@@ -7,6 +7,8 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type DragEvent,
+  type PointerEvent,
 } from 'react';
 import Image from 'next/image';
 import { toast } from '@/components/ui/toast';
@@ -35,6 +37,12 @@ import {
   type MemberOutcome,
   type BackfillStatus,
 } from '@/lib/desk-client';
+import {
+  planPileDrop,
+  nextPileName,
+  type PileDropPlan,
+  type PileDropTarget,
+} from '@/lib/pile-gestures';
 import type { SharedItem, ItemReference } from '@/lib/shared-items';
 import type { Clip } from '@/lib/domain';
 import {
@@ -59,7 +67,8 @@ type DeskContext = {
   progress: () => void;
   catchInto: (pile?: Pile) => void;
   details: (item: SharedItem) => void;
-  removed: (undo: Undo) => void;
+  removed: (undo: RemovalUndo) => void;
+  added: (undo: AdditionUndo) => void;
 };
 const Context = createContext<DeskContext | null>(null);
 export const useDesk = () => useContext(Context)!;
@@ -243,17 +252,18 @@ export function DeskProvider({ children }: { children: ReactNode }) {
         catchInto: (pile) => setCatchTarget({ pile }),
         details: setDetails,
         removed: (undo) => setUndos((current) => [...current, undo]),
+        added: (undo) => setUndos((current) => [...current, undo]),
       }}
     >
       {children}
       <section className="p3-undo-stack" aria-label="Removal notifications">
         {undos.map((undo) => (
           <UndoNotice
-            key={undo.operationId}
+            key={undo.kind === 'remove' ? undo.operationId : `${undo.kind}:${undo.pile.id}`}
             undo={undo}
             onDone={() =>
               setUndos((current) =>
-                current.filter((u) => u.operationId !== undo.operationId),
+                current.filter((candidate) => candidate !== undo),
               )
             }
           />
@@ -395,28 +405,35 @@ function PileForm({
 }: {
   pile?: Pile;
   refs?: ItemReference[];
-  onDone: () => void;
+  onDone: (created?: Pile) => void;
   onClose: () => void;
 }) {
   const [sent, setSent] = useState(false);
-  const [name, setName] = useState(pile?.name ?? ''),
+  const [name, setName] = useState(pile?.name ?? 'Pile 1'),
     [color, setColor] = useState(pile?.color ?? 'blue'),
     [error, setError] = useState(''),
     [busy, setBusy] = useState(false),
     [duplicates, setDuplicates] = useState<string[]>([]);
   const intent = useRef<Intent | null>(null),
     lock = useRef(false);
+  const pileId = pile?.id;
   useEffect(() => {
     const c = new AbortController();
     api<PilePage>('v1/piles?limit=100', { signal: c.signal })
-      .then((p) =>
+      .then((p) => {
         setDuplicates(
-          p.piles.filter((p) => p.id !== pile?.id).map((p) => p.name),
-        ),
-      )
+          p.piles.filter((p) => p.id !== pileId).map((p) => p.name),
+        );
+        if (!pileId)
+          setName((current) =>
+            current === 'Pile 1'
+              ? nextPileName(p.piles.map((row) => row.name))
+              : current,
+          );
+      })
       .catch(() => {});
     return () => c.abort();
-  }, [pile?.id]);
+  }, [pileId]);
   async function save() {
     if (lock.current) return;
     lock.current = true;
@@ -440,8 +457,8 @@ function PileForm({
         data,
       );
       setSent(true);
-      await intent.current.send();
-      onDone();
+      const result = await intent.current.send<{ pile?: Pile }>();
+      onDone(pile ? undefined : result.pile);
       onClose();
     } catch (e) {
       if (isConflict(e)) {
@@ -508,7 +525,8 @@ function PileForm({
   );
 }
 
-type Undo = {
+type RemovalUndo = {
+  kind: 'remove';
   itemName: string;
   pileName: string;
   pileId: string;
@@ -516,7 +534,24 @@ type Undo = {
   operationId: string;
   revision: number;
 };
+type AdditionUndo = {
+  kind: 'add' | 'create';
+  pile: Pile;
+  refs: ItemReference[];
+};
+type Undo = RemovalUndo | AdditionUndo;
 function UndoNotice({ undo, onDone }: { undo: Undo; onDone: () => void }) {
+  if (undo.kind !== 'remove')
+    return <AdditionUndoNotice undo={undo} onDone={onDone} />;
+  return <RemovalUndoNotice undo={undo} onDone={onDone} />;
+}
+function RemovalUndoNotice({
+  undo,
+  onDone,
+}: {
+  undo: RemovalUndo;
+  onDone: () => void;
+}) {
   const { refresh } = useDesk(),
     [error, setError] = useState(''),
     [stale, setStale] = useState(false),
@@ -573,6 +608,74 @@ function UndoNotice({ undo, onDone }: { undo: Undo; onDone: () => void }) {
     </div>
   );
 }
+function AdditionUndoNotice({
+  undo,
+  onDone,
+}: {
+  undo: AdditionUndo;
+  onDone: () => void;
+}) {
+  const { refresh } = useDesk(),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState('');
+  async function revert() {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      if (undo.kind === 'create') {
+        const impact = await api<{
+          pile: Pile;
+          impactToken: string;
+        }>(`v1/piles/${undo.pile.id}/deletion-impact`);
+        if ((impact.pile.memberCount ?? 0) !== undo.refs.length)
+          throw new Error(
+            'This pile changed after it was created, so Undo will not remove anyone else’s additions.',
+          );
+        await new Intent(`v1/piles/${undo.pile.id}`, 'DELETE', {
+          revision: impact.pile.revision,
+          impactToken: impact.impactToken,
+          mode: 'expose',
+          acknowledgeExposure: true,
+        }).send();
+      } else {
+        for (const ref of undo.refs) {
+          const impact = await api<MemberImpact>(
+            `v1/piles/${undo.pile.id}/members/${ref.kind}/${ref.id}/impact`,
+          );
+          await new Intent(`v1/piles/${undo.pile.id}/members`, 'POST', {
+            ref,
+            revision: impact.revision,
+            workspaceRevision: impact.workspaceRevision,
+            action: 'remove',
+          }).send();
+        }
+      }
+      refresh();
+      onDone();
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="p3-undo" aria-label="Pile addition result">
+      <output>
+        {undo.kind === 'create'
+          ? `Created ${undo.pile.name}.`
+          : `Added ${undo.refs.length} item${undo.refs.length === 1 ? '' : 's'} to ${undo.pile.name}.`}
+      </output>
+      <Button disabled={busy} onClick={() => void revert()}>
+        {busy ? 'Undoing…' : 'Undo'}
+      </Button>
+      <Button variant="ghost" disabled={busy} onClick={onDone}>
+        Dismiss
+      </Button>
+      <ErrorText error={error} />
+    </div>
+  );
+}
 function MembershipDialog({
   refs,
   onClose,
@@ -592,7 +695,7 @@ function MembershipDialog({
   }, []);
   const [batchPile, setBatchPile] = useState<Pile | null>(null);
   const [reconfirm, setReconfirm] = useState(false);
-  const { refresh, removed } = useDesk(),
+  const { refresh, removed, added } = useDesk(),
     [piles, setPiles] = useState<Pile[]>([]),
     [items, setItems] = useState<SharedItem[]>([]),
     [error, setError] = useState(''),
@@ -651,12 +754,15 @@ function MembershipDialog({
     setReconfirm(false);
     cancel.current = false;
     try {
+      const addedRefs: ItemReference[] = [];
       while (batch.remaining.length) {
-        await batch.step(() => !alive.current || cancel.current);
+        const outcome = await batch.step(() => !alive.current || cancel.current);
+        if (outcome?.changed) addedRefs.push(outcome.item.ref);
         setResult(`${batch.done} of ${refs.length} additions confirmed.`);
       }
       pending.current = null;
       setBatchPile(null);
+      if (addedRefs.length) added({ kind: 'add', pile: batch.pile, refs: addedRefs });
       refresh();
       await read();
     } catch (e) {
@@ -785,7 +891,8 @@ function MembershipDialog({
         <PileForm
           refs={refs}
           onClose={() => setNewPile(false)}
-          onDone={() => {
+          onDone={(created) => {
+            if (created) added({ kind: 'create', pile: created, refs });
             refresh();
             onClose();
           }}
@@ -798,6 +905,7 @@ function MembershipDialog({
           onDone={(out) => {
             didRemove.current = true;
             removed({
+              kind: 'remove',
               itemName: removal.item.name,
               pileName: removal.pile.name,
               pileId: removal.pile.id,
@@ -1042,7 +1150,82 @@ function DeletePileDialog({
   );
 }
 
-function PileCover({ pile, onOpen }: { pile: Pile; onOpen: () => void }) {
+function InlinePileRename({
+  pile,
+  onDone,
+  onCancel,
+}: {
+  pile: Pile;
+  onDone: (pile: Pile) => void;
+  onCancel: () => void;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const [name, setName] = useState(pile.name),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState('');
+  useEffect(() => {
+    input.current?.focus();
+    input.current?.select();
+  }, []);
+  async function save() {
+    if (!name.trim() || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const result = await new Intent(`v1/piles/${pile.id}`, 'PATCH', {
+        revision: pile.revision,
+        name,
+      }).send<{ pile: Pile }>();
+      onDone(result.pile);
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <form
+      className="p3-inline-rename"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void save();
+      }}
+    >
+      <label htmlFor="new-pile-name">
+        New pile created — name it
+        <Input
+          ref={input}
+          id="new-pile-name"
+          value={name}
+          maxLength={120}
+          disabled={busy}
+          onChange={(event) => setName(event.target.value)}
+        />
+      </label>
+      <Button type="submit" disabled={busy || !name.trim()}>
+        {busy ? 'Saving…' : 'Save name'}
+      </Button>
+      <Button type="button" variant="outline" disabled={busy} onClick={onCancel}>
+        Keep {pile.name}
+      </Button>
+      <ErrorText error={error} />
+    </form>
+  );
+}
+
+function PileCover({
+  pile,
+  onOpen,
+  dropping,
+  onDragOver,
+  onDrop,
+}: {
+  pile: Pile;
+  onOpen: () => void;
+  dropping?: boolean;
+  onDragOver?: (event: DragEvent<HTMLElement>) => void;
+  onDrop?: (event: DragEvent<HTMLElement>) => void;
+}) {
   const element = useRef<HTMLElement>(null),
     [previews, setPreviews] = useState<SharedItem[]>([]),
     [error, setError] = useState(false);
@@ -1069,8 +1252,17 @@ function PileCover({ pile, onOpen }: { pile: Pile; onOpen: () => void }) {
     };
   }, [pile.id, pile.revision]);
   return (
-    <article ref={element} className={`p3-cover p3-${pile.color}`}>
-      <button className="p3-cover-open" onClick={onOpen}>
+    <article
+      ref={element}
+      className={`p3-cover p3-${pile.color} ${dropping ? 'is-drop-target' : ''}`}
+    >
+      <button
+        className="p3-cover-open"
+        data-pile-drop-pile={pile.id}
+        onDragOver={onDragOver}
+        onDrop={onDrop}
+        onClick={onOpen}
+      >
         <span className="p3-cover-previews">
           {previews.map((i) => (
             <span key={keyOf(i.ref)}>
@@ -1129,6 +1321,10 @@ export function DeskSurface({
     [error, setError] = useState(''),
     [selected, setSelected] = useState<string[]>([]),
     [selecting, setSelecting] = useState(false),
+    [dragged, setDragged] = useState<SharedItem | null>(null),
+    [dropTarget, setDropTarget] = useState<string | null>(null),
+    [renamePile, setRenamePile] = useState<Pile | null>(null),
+    [formedPile, setFormedPile] = useState(''),
     [query, setQuery] = useState('');
   const [form, setForm] = useState<{
       pile?: Pile;
@@ -1144,6 +1340,13 @@ export function DeskSurface({
     [moveFailed, setMoveFailed] = useState(false);
   const pinRemaining = useRef<SharedItem[] | null>(null);
   const [pinsPending, setPinsPending] = useState(false);
+  const touch = useRef<{
+    item: SharedItem;
+    x: number;
+    y: number;
+    timer: ReturnType<typeof setTimeout> | null;
+    dragging: boolean;
+  } | null>(null);
   const loadedScope = useRef('');
   const pileId = pile?.id;
   const navigatePile = useCallback(
@@ -1197,6 +1400,7 @@ export function DeskSurface({
         setCursor(null);
         loadedScope.current = scope;
       }
+      const pileList = view === 'desk' ? api<PilePage>('v1/piles?limit=100', { signal: c.signal }) : null;
       if (view === 'piles' && !pileId) {
         const data = await api<PilePage>('v1/piles?limit=100', {
           signal: c.signal,
@@ -1218,6 +1422,10 @@ export function DeskSurface({
           setItems(data.items);
           setCursor(data.nextCursor);
         }
+      }
+      if (pileList) {
+        const data = await pileList;
+        if (g === generation.current) setPiles(data.piles);
       }
     })()
       .catch((e) => {
@@ -1283,6 +1491,97 @@ export function DeskSurface({
       ),
     );
     anchor.current = k;
+  }
+  function clearDrag() {
+    if (touch.current?.timer) clearTimeout(touch.current.timer);
+    touch.current = null;
+    setDragged(null);
+    setDropTarget(null);
+  }
+  function targetAt(element: Element | null): PileDropTarget | null {
+    const target = element?.closest<HTMLElement>('[data-pile-drop-item],[data-pile-drop-pile]');
+    if (!target) return null;
+    const pileId = target.dataset.pileDropPile;
+    if (pileId) return { type: 'pile', pileId };
+    const key = target.dataset.pileDropItem;
+    const item = items.find((candidate) => keyOf(candidate.ref) === key);
+    return item ? { type: 'item', ref: item.ref } : null;
+  }
+  async function commitDrop(plan: PileDropPlan) {
+    setBusy(true);
+    setError('');
+    try {
+      if (plan.action === 'create') {
+        const created = await new Intent('v1/piles', 'POST', {
+          name: plan.name,
+          members: plan.members,
+        }).send<{ pile: Pile }>();
+        setPiles((old) => [created.pile, ...old]);
+        setResult(`Created ${created.pile.name} with ${plan.members.length} items.`);
+        setFormedPile(created.pile.name);
+        window.setTimeout(() => setFormedPile(''), 850);
+        desk.added({ kind: 'create', pile: created.pile, refs: plan.members });
+        setRenamePile(created.pile);
+        desk.refresh();
+      } else {
+        const target = piles.find((candidate) => candidate.id === plan.pileId) ??
+          (await api<{ pile: Pile }>(`v1/piles/${plan.pileId}`)).pile;
+        const batch = new MembershipBatch(target, plan.members);
+        batch.confirm();
+        const addedRefs: ItemReference[] = [];
+        while (batch.remaining.length) {
+          const outcome = await batch.step();
+          if (outcome?.changed) addedRefs.push(outcome.item.ref);
+        }
+        setResult(`Added ${plan.members.length} item${plan.members.length === 1 ? '' : 's'} to ${target.name}.`);
+        if (addedRefs.length)
+          desk.added({ kind: 'add', pile: target, refs: addedRefs });
+        desk.refresh();
+      }
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  function drop(item: SharedItem, target: import('@/lib/pile-gestures').PileDropTarget | null) {
+    if (!target) return;
+    const plan = planPileDrop(item.ref, target, piles.map((candidate) => candidate.name));
+    if (plan) void commitDrop(plan);
+  }
+  function startTouch(event: PointerEvent<HTMLElement>, item: SharedItem) {
+    if (
+      event.pointerType !== 'touch' ||
+      selecting ||
+      (event.target instanceof Element && event.target.closest('button,a,input,textarea,select'))
+    )
+      return;
+    const state = { item, x: event.clientX, y: event.clientY, timer: null as ReturnType<typeof setTimeout> | null, dragging: false };
+    state.timer = setTimeout(() => {
+      setSelecting(true);
+      toggle(item);
+      touch.current = null;
+    }, 500);
+    touch.current = state;
+  }
+  function moveTouch(event: PointerEvent<HTMLElement>) {
+    const state = touch.current;
+    if (!state || event.pointerType !== 'touch') return;
+    if (!state.dragging && Math.hypot(event.clientX - state.x, event.clientY - state.y) > 12) {
+      if (state.timer) clearTimeout(state.timer);
+      state.dragging = true;
+      setDragged(state.item);
+    }
+    if (state.dragging) {
+      const target = targetAt(document.elementFromPoint(event.clientX, event.clientY));
+      setDropTarget(target?.type === 'pile' ? `pile:${target.pileId}` : target ? keyOf(target.ref) : null);
+    }
+  }
+  function endTouch(event: PointerEvent<HTMLElement>) {
+    const state = touch.current;
+    if (state?.dragging)
+      drop(state.item, targetAt(document.elementFromPoint(event.clientX, event.clientY)));
+    clearDrag();
   }
   async function pinAll() {
     if (busy) return;
@@ -1408,7 +1707,19 @@ export function DeskSurface({
           {pile ? 'Catch into this pile' : 'Catch something'}
         </Button>
         {!pile && (
-          <Button variant="outline" onClick={() => setForm({})}>
+          <Button
+            variant="outline"
+            disabled={busy}
+            onClick={() =>
+              void commitDrop(
+                {
+                  action: 'create',
+                  name: nextPileName(piles.map((candidate) => candidate.name)),
+                  members: [],
+                },
+              )
+            }
+          >
             New pile
           </Button>
         )}
@@ -1443,6 +1754,11 @@ export function DeskSurface({
       </div>
       <ErrorText error={error} />
       <output>{result}</output>
+      {formedPile && (
+        <output className="p3-pile-formed" aria-live="polite">
+          {formedPile} formed
+        </output>
+      )}
       {listMode ? (
         <>
           <div className="p3-grid">
@@ -1450,6 +1766,18 @@ export function DeskSurface({
               <PileCover
                 key={p.id}
                 pile={p}
+                dropping={dropTarget === `pile:${p.id}`}
+                onDragOver={(event) => {
+                  if (!dragged) return;
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = 'move';
+                  setDropTarget(`pile:${p.id}`);
+                }}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  if (dragged) drop(dragged, { type: 'pile', pileId: p.id });
+                  clearDrag();
+                }}
                 onOpen={() => {
                   navigatePile(p);
                 }}
@@ -1502,7 +1830,7 @@ export function DeskSurface({
           </div>
           {(chosen.length > 0 || pinsPending) && (
             <div className="p3-selection">
-              <span>{chosen.length} selected</span>
+              <span aria-live="polite">{chosen.length} selected</span>
               <Button
                 disabled={busy || pinsPending}
                 onClick={() => desk.membership(chosen.map((i) => i.ref))}
@@ -1510,10 +1838,14 @@ export function DeskSurface({
                 Add to pile
               </Button>
               <Button
-                disabled={busy || chosen.length > 50}
-                onClick={() => setForm({ refs: chosen.map((i) => i.ref) })}
+                variant="outline"
+                disabled={busy}
+                onClick={() => {
+                  setSelected([]);
+                  setSelecting(false);
+                }}
               >
-                New pile (up to 50)
+                Cancel
               </Button>
               <Button disabled={busy} onClick={() => void pinAll()}>
                 {pinsPending ? 'Retry remaining pins' : 'Pin selected'}
@@ -1534,9 +1866,40 @@ export function DeskSurface({
             {visible.map((item) => {
               const index = items.indexOf(item);
               return (
+                <>
+                {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
                 <article
                   key={keyOf(item.ref)}
-                  className={`p3-item ${item.pinned ? 'is-pinned' : ''}`}
+                  data-pile-drop-item={keyOf(item.ref)}
+                  draggable={!selecting}
+                  className={`p3-item ${item.pinned ? 'is-pinned' : ''} ${dropTarget === keyOf(item.ref) ? 'is-drop-target' : ''}`}
+                  onDragStart={(event) => {
+                    if (selecting) return event.preventDefault();
+                    event.dataTransfer.effectAllowed = 'move';
+                    event.dataTransfer.setData('text/plain', keyOf(item.ref));
+                    setDragged(item);
+                  }}
+                  onDragOver={(event) => {
+                    if (!dragged || keyOf(dragged.ref) === keyOf(item.ref)) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = 'move';
+                    setDropTarget(keyOf(item.ref));
+                  }}
+                  onDragLeave={() =>
+                    setDropTarget((current) =>
+                      current === keyOf(item.ref) ? null : current,
+                    )
+                  }
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    if (dragged) drop(dragged, { type: 'item', ref: item.ref });
+                    clearDrag();
+                  }}
+                  onDragEnd={clearDrag}
+                  onPointerDown={(event) => startTouch(event, item)}
+                  onPointerMove={moveTouch}
+                  onPointerUp={endTouch}
+                  onPointerCancel={clearDrag}
                 >
                   {selecting && (
                     <label className="p3-select">
@@ -1640,6 +2003,7 @@ export function DeskSurface({
                     </div>
                   )}
                 </article>
+                </>
               );
             })}
           </div>
@@ -1657,7 +2021,45 @@ export function DeskSurface({
           )}
         </>
       )}
+      {dragged && piles.length > 0 && (
+        <aside className="p3-drop-shelf" aria-label="Pile drop targets">
+          <strong>Drop into a pile</strong>
+          <div>
+            {piles.map((candidate) => (
+              <button
+                key={candidate.id}
+                type="button"
+                data-pile-drop-pile={candidate.id}
+                className={dropTarget === `pile:${candidate.id}` ? 'is-drop-target' : ''}
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  event.dataTransfer.dropEffect = 'move';
+                  setDropTarget(`pile:${candidate.id}`);
+                }}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  drop(dragged, { type: 'pile', pileId: candidate.id });
+                  clearDrag();
+                }}
+              >
+                {candidate.name}
+              </button>
+            ))}
+          </div>
+        </aside>
+      )}
       {loading && <output>Loading…</output>}
+      {renamePile && (
+        <InlinePileRename
+          pile={renamePile}
+          onDone={(updated) => {
+            setPiles((current) => current.map((row) => row.id === updated.id ? updated : row));
+            setRenamePile(null);
+            desk.refresh();
+          }}
+          onCancel={() => setRenamePile(null)}
+        />
+      )}
       {form && (
         <PileForm
           {...form}
