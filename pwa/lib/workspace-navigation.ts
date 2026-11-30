@@ -1,5 +1,7 @@
 // `content` is the saved value for the Documents view. It predates the
-// Documents name and is kept so stored start pages keep working.
+// Documents name and is kept so stored start pages keep working. Clipboard and
+// Documents are no longer destinations: they open Desk filtered to that source
+// (see `deskEntry`), so every stored value still has a sensible meaning.
 export const workspacePages = [
   { value: 'desk', label: 'Desk' },
   { value: 'piles', label: 'Piles' },
@@ -9,6 +11,21 @@ export const workspacePages = [
 
 export type WorkspacePage = (typeof workspacePages)[number]['value'];
 type Browser = Pick<Window, 'localStorage' | 'sessionStorage' | 'performance'>;
+
+/** The choices Settings offers. Older stored values stay valid. */
+export const startPages = workspacePages.slice(0, 2);
+export type Destination = 'desk' | 'piles';
+export type DeskSource = '' | 'clipboard' | 'documents';
+/** Where a stored page opens now: Clipboard and Documents become Desk filters. */
+export function deskEntry(page: WorkspacePage): {
+  view: Destination;
+  source: DeskSource;
+} {
+  if (page === 'piles') return { view: 'piles', source: '' };
+  if (page === 'clipboard') return { view: 'desk', source: 'clipboard' };
+  if (page === 'content') return { view: 'desk', source: 'documents' };
+  return { view: 'desk', source: '' };
+}
 
 export function isWorkspacePage(value: unknown): value is WorkspacePage {
   return workspacePages.some((page) => page.value === value);

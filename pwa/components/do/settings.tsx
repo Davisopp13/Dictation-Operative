@@ -2,11 +2,28 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Switch } from '@/components/ui/switch';
-import { workspacePages, type WorkspacePage } from '@/lib/workspace-navigation';
-import { post, errorMessage } from '@/lib/client';
+import {
+  deskEntry,
+  startPages,
+  type WorkspacePage,
+} from '@/lib/workspace-navigation';
+import { api, post, errorMessage } from '@/lib/client';
+import type { BackfillStatus } from '@/lib/desk-client';
 import { authClient } from '@/lib/auth-client';
 import { ScreenTitle } from './screen-title';
 import { useTheme, type Theme } from './theme';
+
+type Storage = {
+  usedBytes: number;
+  pendingBytes: number;
+  itemCount: number;
+  itemLimit: number;
+  accountLimit: number;
+};
+const size = (bytes: number) =>
+  bytes >= 1e9
+    ? `${(bytes / 1e9).toFixed(2)} GB`
+    : `${(bytes / 1e6).toFixed(1)} MB`;
 
 export type SettingsState = {
   clipboardDailyCleanup?: boolean;
@@ -65,6 +82,7 @@ export function SettingsPage({
   locked,
   onSync,
   onCollections,
+  onCollectionProgress,
   onExport,
   onImport,
 }: {
@@ -77,6 +95,7 @@ export function SettingsPage({
   locked: boolean;
   onSync: () => void;
   onCollections: () => void;
+  onCollectionProgress: () => void;
   onExport: () => void;
   onImport: () => void;
 }) {
@@ -85,6 +104,22 @@ export function SettingsPage({
   const [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
     [success, setSuccess] = useState('');
+  const [storage, setStorage] = useState<Storage | null>(null),
+    [storageError, setStorageError] = useState(false),
+    [backfill, setBackfill] = useState<BackfillStatus | null>(null);
+  useEffect(() => {
+    const c = new AbortController();
+    api<Storage>('v1/documents?limit=1', { signal: c.signal })
+      .then(setStorage)
+      .catch(() => {
+        if (!c.signal.aborted) setStorageError(true);
+      });
+    api<BackfillStatus>('v1/collection-backfill', { signal: c.signal })
+      .then(setBackfill)
+      .catch(() => {});
+    return () => c.abort();
+  }, []);
+  const opensOn = deskEntry(startPage);
   async function change(data: unknown) {
     setBusy(true);
     setError('');
@@ -102,7 +137,7 @@ export function SettingsPage({
     <>
       <ScreenTitle
         title="Settings"
-        subtitle="Where the app opens and how long Clipboard items are kept."
+        subtitle="Start page, cleanup, storage and your devices."
         accent="sticky"
       />
       {error && (
@@ -125,11 +160,11 @@ export function SettingsPage({
             className="segmented segmented-fill"
             aria-label="Start page"
           >
-            {workspacePages.map((page) => (
+            {startPages.map((page) => (
               <button
                 key={page.value}
                 type="button"
-                aria-pressed={startPage === page.value}
+                aria-pressed={opensOn.view === page.value}
                 onClick={() => {
                   setError('');
                   setSuccess('');
@@ -145,6 +180,13 @@ export function SettingsPage({
               </button>
             ))}
           </fieldset>
+          {opensOn.source && (
+            <p className="subtle text-sm">
+              Opens Desk showing{' '}
+              {opensOn.source === 'clipboard' ? 'Clipboard' : 'files and links'}
+              , as you chose before. Pick Desk to show everything.
+            </p>
+          )}
         </section>
 
         <section className="settings-card" aria-labelledby="set-sync">
@@ -171,16 +213,16 @@ export function SettingsPage({
         </section>
 
         <section className="settings-card" aria-labelledby="set-clean">
-          <h2 id="set-clean">Daily Clipboard cleanup</h2>
+          <h2 id="set-clean">Daily cleanup</h2>
           <p id="clipboard-cleanup-description">
-            Once a day, removes unpinned Clipboard text and images older than 24
-            hours when they have no protection, even when the app is closed.
-            Pinned items, piled items, pending collections and Documents stay
-            put, and so do earlier dictation history and text saved before this
-            setting existed.
+            Once a day, clears notes and images older than 24 hours, even when
+            the app is closed. Anything pinned or in a pile stays, and so do
+            files, links, text still moving from an older collection, earlier
+            dictation history and text saved before this setting existed. Items
+            that will be cleared show <strong>Temporary</strong>.
           </p>
           <label className="settings-switch" htmlFor="clipboard-daily-cleanup">
-            Clean up unpinned items daily
+            Clear temporary items daily
             <Switch
               id="clipboard-daily-cleanup"
               checked={!!settings.clipboardDailyCleanup}
@@ -209,28 +251,54 @@ export function SettingsPage({
           </fieldset>
         </section>
 
-        <section className="settings-card" aria-labelledby="set-collections">
-          <h2 id="set-collections">Collections</h2>
-          <p>
-            Suggested collection names for organizing saved text. Give any saved
-            text a collection and tags when you open it.
-          </p>
-          <button
-            type="button"
-            className="button-secondary"
-            disabled={locked}
-            onClick={onCollections}
-          >
-            Edit collections
-          </button>
+        <section className="settings-card" aria-labelledby="set-storage">
+          <h2 id="set-storage">Storage</h2>
+          {storage ? (
+            <>
+              <label className="settings-meter" htmlFor="settings-storage">
+                <span>
+                  Files: {size(storage.usedBytes)} of{' '}
+                  {size(storage.accountLimit)}
+                </span>
+                <span>
+                  {storage.itemCount} of {storage.itemLimit} files and links
+                </span>
+              </label>
+              <progress
+                id="settings-storage"
+                className="settings-progress"
+                max={storage.accountLimit}
+                value={storage.usedBytes}
+              />
+              {storage.usedBytes >= storage.accountLimit * 0.9 && (
+                <output className="settings-warning">
+                  Almost full. Delete files you no longer need to make room.
+                </output>
+              )}
+              {!!storage.pendingBytes && (
+                <p className="subtle text-sm">
+                  {size(storage.pendingBytes)} is held for unfinished uploads or
+                  files being deleted. It frees up within a day.
+                </p>
+              )}
+              <p className="subtle text-sm">
+                Up to 50 MB per file. Notes and images are counted separately.
+              </p>
+            </>
+          ) : (
+            <p className="subtle">
+              {storageError
+                ? 'Storage use is unavailable right now.'
+                : 'Checking…'}
+            </p>
+          )}
         </section>
 
         <section className="settings-card" aria-labelledby="set-account">
           <h2 id="set-account">Account sign-in</h2>
           <p>
             Signed in as <strong className="break-all">{email}</strong>. Use the
-            same account on another device to see the same Clipboard and
-            Documents.
+            same account on another device to see the same Desk.
           </p>
           <div className="settings-actions">
             <Link href="/account/sign-in" className="button-secondary">
@@ -264,8 +332,8 @@ export function SettingsPage({
         <section className="settings-card" aria-labelledby="set-backup">
           <h2 id="set-backup">Backup</h2>
           <p>
-            A complete copy of your saved text, versions included. Images and
-            Documents are not part of it.
+            A complete copy of your notes, versions included. Images, files and
+            links are not part of it.
           </p>
           <div className="settings-actions">
             <button
@@ -287,8 +355,49 @@ export function SettingsPage({
           </div>
         </section>
       </div>
+      <details
+        className="settings-advanced"
+        open={!!backfill?.pending || undefined}
+      >
+        <summary>Advanced</summary>
+        <section className="settings-card" aria-labelledby="set-collections">
+          <h2 id="set-collections">Older collections</h2>
+          <p>
+            Collections were the old way to group notes. Piles replace them:
+            each collection label becomes a pile with the same notes. Nothing is
+            copied or deleted.
+          </p>
+          {backfill?.pending ? (
+            <output className="settings-warning">
+              {backfill.pending} note{backfill.pending === 1 ? '' : 's'} still
+              {backfill.pending === 1 ? ' has' : ' have'} a collection label
+              waiting to become a pile. They’re kept safe from daily cleanup
+              until then.
+            </output>
+          ) : backfill ? (
+            <p className="subtle text-sm">All collections are in piles.</p>
+          ) : null}
+          <div className="settings-actions">
+            <button
+              type="button"
+              className="button-secondary"
+              onClick={onCollectionProgress}
+            >
+              {backfill?.pending ? 'Move them into piles' : 'Collection status'}
+            </button>
+            <button
+              type="button"
+              className="button-secondary"
+              disabled={locked}
+              onClick={onCollections}
+            >
+              Name suggestions
+            </button>
+          </div>
+        </section>
+      </details>
       <p className="settings-foot">
-        Your saved Clipboard and Documents need a connection.{' '}
+        Your Desk needs a connection.{' '}
         <Link href="/privacy" className="text-link">
           Privacy & storage
         </Link>

@@ -14,6 +14,17 @@ would sign people out, break device pairing, or orphan stored data.
 
 ## Included
 
+- **Navigation**: Desk | + | Piles. Desk shows everything newest first, with
+  one search across notes (full text, tags, older collection labels), image and
+  file names, links and pile names (`GET /api/v1/items?q=&type=&source=&pinned=`,
+  server side, cursor-bound to its filters). The mint + opens one capture sheet
+  (paste or write, add files, scan); pasted HTTPS links are saved as links using
+  the existing validator. Piles group items; Settings holds start page, cleanup,
+  storage and an Advanced area for older collections. Clipboard and Documents are
+  no longer destinations: stored start pages, current tabs and history entries
+  for them open Desk filtered to that source (`deskEntry` in
+  `lib/workspace-navigation.ts`). Their stores, limits and cleanup rules below
+  are unchanged.
 - **Clipboard**: All combines saved text and images by most recent activity,
   Pinned keeps reusable items handy, and Images shows saved pictures. Add text
   by typing, pasting, or **Paste from clipboard**. Text keeps its originals,

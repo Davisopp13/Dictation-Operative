@@ -179,7 +179,8 @@ void test('shared items and membership contracts on real D1', async (t) => {
           ).status,
           400,
         );
-        assert.equal((await call('items?q=hello')).status, 400);
+        assert.equal((await call('items?tag=hello')).status, 400);
+        assert.equal((await call('items?type=video')).status, 400);
         assert.equal(
           (await view(image)).capabilities.copy,
           'image-if-supported',
@@ -208,6 +209,129 @@ void test('shared items and membership contracts on real D1', async (t) => {
       },
     );
     await t.test(
+      'Desk search and filters cover every source and stay bound to their cursor',
+      async () => {
+        const owner = 'carol';
+        const get = async (path: string) => {
+          const r = await call(path, 'GET', undefined, owner);
+          const result = (await r.json()) as TestResponse;
+          assert.equal(r.status, 200, JSON.stringify(result));
+          return result;
+        };
+        const keys = (r: TestResponse) =>
+          r.items.map((i) => `${i.ref.kind}:${i.ref.id}`).sort();
+        // Matching text sits past the 500-character excerpt; a literal %
+        // must not act as a wildcard.
+        const r1 = await call(
+          'text',
+          'POST',
+          {
+            id: 'search-text-1',
+            content: 'x'.repeat(700) + ' Quarterly 50% invoice',
+          },
+          owner,
+        );
+        assert.equal(r1.status, 201);
+        await seedText('search-text-2', owner);
+        await seedImage('search-image', owner);
+        await db
+          .prepare(
+            "UPDATE clipboard_images SET name='Receipt photo' WHERE id='search-image'",
+          )
+          .run();
+        await seedDoc('search-file', owner);
+        await seedDoc('search-link', owner, 'link');
+        await seedText('search-other', 'dave');
+        assert.deepEqual(keys(await get('items?q=quarterly')), [
+          'text:search-text-1',
+        ]);
+        assert.deepEqual(keys(await get('items?q=50%25')), [
+          'text:search-text-1',
+        ]);
+        assert.deepEqual(keys(await get('items?q=5_%25')), []);
+        assert.deepEqual(keys(await get('items?q=receipt')), [
+          'image:search-image',
+        ]);
+        assert.deepEqual(keys(await get('items?q=fixture.pdf&type=file')), [
+          'document:search-file',
+        ]);
+        assert.deepEqual(keys(await get('items?q=docs.google')), [
+          'document:search-link',
+        ]);
+        assert.deepEqual(keys(await get('items?q=hello')), [
+          'text:search-text-2',
+        ]);
+        assert.deepEqual(keys(await get('items?type=link')), [
+          'document:search-link',
+        ]);
+        assert.deepEqual(keys(await get('items?type=file')), [
+          'document:search-file',
+        ]);
+        assert.deepEqual(keys(await get('items?type=image')), [
+          'image:search-image',
+        ]);
+        assert.deepEqual(keys(await get('items?source=documents')), [
+          'document:search-file',
+          'document:search-link',
+        ]);
+        assert.equal((await get('items?source=clipboard')).items.length, 3);
+        assert.deepEqual(keys(await get('items?pinned=true')), []);
+        await db
+          .prepare("UPDATE content_items SET pinned=1 WHERE id='search-file'")
+          .run();
+        assert.deepEqual(keys(await get('items?pinned=true')), [
+          'document:search-file',
+        ]);
+        // A pile's name finds its members.
+        await db
+          .prepare(
+            "INSERT INTO piles(id,owner,name,updated_at) VALUES ('search-pile',?,'Tax season',0)",
+          )
+          .bind(owner)
+          .run();
+        const pileRevision = (await get('piles/search-pile/members')).pile
+          .revision;
+        const added = await call(
+          'piles/search-pile/members',
+          'POST',
+          {
+            operationId: crypto.randomUUID(),
+            revision: pileRevision,
+            ref: { kind: 'image', id: 'search-image' },
+            action: 'add',
+          },
+          owner,
+        );
+        assert.equal(added.status, 200);
+        assert.deepEqual(keys(await get('items?q=tax%20season')), [
+          'image:search-image',
+        ]);
+        // Filtered pages chain through their own cursor and reject another filter's.
+        const page = await get('items?source=clipboard&limit=1');
+        assert.ok(page.nextCursor);
+        const next = await get(
+          `items?source=clipboard&limit=1&cursor=${page.nextCursor}`,
+        );
+        assert.equal(next.items.length, 1);
+        assert.equal(
+          (
+            await call(
+              `items?limit=1&cursor=${page.nextCursor}`,
+              'GET',
+              undefined,
+              owner,
+            )
+          ).status,
+          400,
+        );
+        assert.equal(
+          (await call(`items?q=${'a'.repeat(201)}`, 'GET', undefined, owner))
+            .status,
+          400,
+        );
+      },
+    );
+    await t.test(
       'owner checked twice; retry receipts survive subsequent changes without reapplying',
       async () => {
         const pile = await seedPile(),
@@ -231,7 +355,9 @@ void test('shared items and membership contracts on real D1', async (t) => {
           );
         await assert.rejects(
           db
-            .prepare('INSERT INTO pile_members(pile_id,owner,kind,item_id,position,active,last_operation) VALUES (?,?,?,?,0,1,?)')
+            .prepare(
+              'INSERT INTO pile_members(pile_id,owner,kind,item_id,position,active,last_operation) VALUES (?,?,?,?,0,1,?)',
+            )
             .bind(pile, 'alice', 'text', foreign.id, 'bad-op-01')
             .run(),
           /item_gone/,

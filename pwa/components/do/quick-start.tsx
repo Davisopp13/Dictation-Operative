@@ -111,16 +111,15 @@ function GuideContent() {
           <p>{quickStart.sync}</p>
           <p className="guide-tip">
             Handoff transfers are encrypted between your paired devices and
-            expire after two minutes. Keep the app open and both devices
-            online.
+            expire after two minutes. Keep the app open and both devices online.
           </p>
         </section>
       </div>
       <p className="guide-note">
         <Check aria-hidden="true" />
         <span>
-          Your saved Clipboard and Documents are private to your signed-in
-          account and need an internet connection.
+          Everything on your Desk is private to your signed-in account and needs
+          an internet connection.
         </span>
       </p>
     </div>

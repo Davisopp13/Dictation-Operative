@@ -10,7 +10,9 @@ export function ScreenTitle({
   subtitle,
   accent,
   aside,
+  id,
 }: {
+  id?: string;
   title: string;
   subtitle: string;
   accent: 'mint' | 'page' | 'sticky';
@@ -21,10 +23,13 @@ export function ScreenTitle({
       <div className="screen-head-text">
         <div className="screen-title-row">
           <div className="screen-title">
-            <h1>{title}</h1>
+            <h1 id={id}>{title}</h1>
             <span className="screen-title-bar" aria-hidden="true" />
           </div>
-          <span className={`title-accent title-accent-${accent}`} aria-hidden="true">
+          <span
+            className={`title-accent title-accent-${accent}`}
+            aria-hidden="true"
+          >
             <i />
             <i />
             <i />

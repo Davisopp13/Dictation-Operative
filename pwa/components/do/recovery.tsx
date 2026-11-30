@@ -51,7 +51,10 @@ export function Recovery({
     window.addEventListener('focus', reload);
     return () => window.removeEventListener('focus', reload);
   }, [reload]);
-  async function act(r: SavedRecording, action: 'save' | 'download' | 'delete') {
+  async function act(
+    r: SavedRecording,
+    action: 'save' | 'download' | 'delete',
+  ) {
     setBusy(r.id);
     setError('');
     setNotice('');
@@ -60,7 +63,7 @@ export function Recovery({
         if (action === 'save') {
           onSaved(await saveTranscript(r));
           setNotice(
-            'Transcript saved to Clipboard. The recording is still on this device.',
+            'Transcript saved to Desk. The recording is still on this device.',
           );
         } else if (action === 'delete') {
           await store.deleteRecording(account, r.id);
@@ -154,7 +157,7 @@ export function Recovery({
             <AlertDialogTitle>Remove this recording?</AlertDialogTitle>
             <AlertDialogDescription>
               This permanently deletes the audio and any cached transcript from
-              this device. Text already saved to Clipboard is kept.
+              this device. Text already saved to Desk is kept.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

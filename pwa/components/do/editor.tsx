@@ -129,7 +129,7 @@ export function ClipEditor({
     if (!clip) return;
     await action(async () => {
       await change({ action: 'edit', content: draft, title });
-      setNotice('Saved to Clipboard.');
+      setNotice('Saved.');
     });
   }
   async function saveOrganization(data: Record<string, unknown>) {
@@ -226,30 +226,36 @@ export function ClipEditor({
                 />
               )}
               <details className="editor-organization">
-                <summary>Collection and tags</summary>
+                <summary>Tags</summary>
 
                 <div className="space-y-2">
-                  <label className="field-label">
-                    Collection
-                    <Input
-                      className="field"
-                      list="do-collections"
-                      maxLength={60}
-                      value={collection}
-                      disabled={locked}
-                      onChange={(e) => setCollection(e.target.value)}
-                    />
-                    <datalist
-                      id="do-collections"
-                      aria-label="Collection suggestions"
-                    >
-                      {organization.collections.map((v) => (
-                        <option key={v} value={v}>
-                          {v}
-                        </option>
-                      ))}
-                    </datalist>
-                  </label>
+                  {!!clip.collection && (
+                    <label className="field-label">
+                      Older collection label
+                      <Input
+                        className="field"
+                        list="do-collections"
+                        maxLength={60}
+                        value={collection}
+                        disabled={locked}
+                        onChange={(e) => setCollection(e.target.value)}
+                      />
+                      <datalist
+                        id="do-collections"
+                        aria-label="Collection suggestions"
+                      >
+                        {organization.collections.map((v) => (
+                          <option key={v} value={v}>
+                            {v}
+                          </option>
+                        ))}
+                      </datalist>
+                      <span className="subtle text-xs">
+                        Piles replace collections. Use Add to pile to organize;
+                        clearing this label never deletes the note.
+                      </span>
+                    </label>
+                  )}
                   <label className="field-label" htmlFor="clip-tags">
                     Tags
                     <Input
@@ -296,7 +302,7 @@ export function ClipEditor({
                       })
                     }
                   >
-                    Save organization
+                    Save tags
                   </Button>
                 </div>
               </details>
@@ -617,8 +623,8 @@ export function ClipEditor({
           <AlertDialogHeader>
             <AlertDialogTitle>Delete this text?</AlertDialogTitle>
             <AlertDialogDescription>
-              This removes the text and all its versions from Clipboard,
-              including All and Pinned. Export anything you want to keep first.
+              This removes the note and all its versions from Desk and every
+              pile. Export anything you want to keep first.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -691,11 +697,12 @@ export function ClipEditor({
         }}
       >
         <DialogContent>
-          <DialogTitle>Change legacy Collection?</DialogTitle>
+          <DialogTitle>Change the older collection label?</DialogTitle>
           <DialogDescription>
-            Changing or clearing this collection can remove its pending cleanup
-            hold and its mapped membership. Other memberships remain. Keep
-            pinned saves the collection and pin atomically.
+            Changing or clearing it can take the note out of the pile made from
+            this collection, and it may then be cleared by daily cleanup. Other
+            piles are unchanged. Keep pinned saves the change and pins the note
+            together.
           </DialogDescription>
           <Button
             disabled={busy}
