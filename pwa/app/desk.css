@@ -1720,6 +1720,424 @@ h3 {
   outline-color: var(--ring);
 }
 
+/* ----- Sign-in layout: what it is and how it works, beside the card ------ */
+/* Wide: lead and steps on the left, the card on the right across both rows.
+   Phone: lead, then the card, then the steps, so signing in comes first. */
+.entry-page-welcome {
+  --welcome-ink: #0b1f47;
+  --welcome-soft: #3d4f75;
+  --welcome-accent: #0056e4;
+  --welcome-panel: #e8f0ff;
+  --welcome-tile: #ffffff;
+  --welcome-faint: #c9dafc;
+  --welcome-eyebrow-bg: #fff4d1;
+  --welcome-eyebrow-ink: #6b4a00;
+}
+.dark .entry-page-welcome {
+  --welcome-ink: var(--foreground);
+  --welcome-soft: var(--muted-foreground);
+  --welcome-accent: #8db6ff;
+  --welcome-panel: rgba(255, 255, 255, 0.06);
+  --welcome-tile: var(--card);
+  --welcome-faint: rgba(255, 255, 255, 0.22);
+  --welcome-eyebrow-bg: rgba(255, 201, 60, 0.14);
+  --welcome-eyebrow-ink: #ffd666;
+}
+.entry-page-welcome .entry-shell {
+  max-width: 1200px;
+  gap: 32px;
+  padding-top: clamp(8px, 3vh, 32px);
+}
+.entry-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 440px);
+  grid-template-rows: auto 1fr;
+  grid-template-areas:
+    'lead card'
+    'steps card';
+  gap: 28px 48px;
+  align-items: start;
+}
+.welcome-lead {
+  grid-area: lead;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.welcome-steps {
+  grid-area: steps;
+}
+.entry-hero > .entry-card {
+  grid-area: card;
+}
+@media (max-width: 900px) {
+  .entry-hero {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    grid-template-areas: 'lead' 'card' 'steps';
+    gap: 24px;
+  }
+}
+.welcome-eyebrow {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--welcome-eyebrow-bg);
+  color: var(--welcome-eyebrow-ink);
+  font-size: 14px;
+  font-weight: 700;
+}
+.welcome-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(34px, 6vw, 56px);
+  font-weight: 900;
+  line-height: 1.04;
+  letter-spacing: -0.02em;
+  color: var(--welcome-ink);
+}
+.welcome-title span {
+  display: block;
+  color: var(--welcome-accent);
+}
+.welcome-summary {
+  margin: 0;
+  max-width: 560px;
+  font-size: clamp(16px, 2vw, 18px);
+  line-height: 1.55;
+  color: var(--welcome-soft);
+}
+.welcome-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 24px;
+  border-radius: 28px;
+  background: var(--welcome-panel);
+}
+.welcome-steps h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 800;
+  color: var(--welcome-accent);
+}
+.welcome-steps ol {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.welcome-step {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px;
+  border-radius: 22px;
+  background: var(--welcome-tile);
+  color: var(--welcome-ink);
+  box-shadow: 0 6px 16px rgba(0, 67, 184, 0.08);
+}
+.welcome-step-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.welcome-step-icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 16px;
+  background: var(--welcome-panel);
+  color: var(--welcome-accent);
+}
+.welcome-step-number {
+  font-family: var(--font-display);
+  font-size: 34px;
+  font-weight: 900;
+  line-height: 1;
+  color: var(--welcome-faint);
+}
+.welcome-step-text h3 {
+  margin: 0 0 4px;
+  font-size: 18px;
+  font-weight: 800;
+}
+.welcome-step-text p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--welcome-soft);
+}
+/* The middle step is the desk itself, so it wears the brand blue. */
+.welcome-step-desk {
+  background: #0056e4;
+  color: #ffffff;
+  box-shadow: 0 10px 22px rgba(0, 86, 228, 0.3);
+}
+.welcome-step-desk .welcome-step-icon {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+.welcome-step-desk .welcome-step-number {
+  color: rgba(255, 255, 255, 0.4);
+}
+.welcome-step-desk .welcome-step-text p {
+  color: rgba(255, 255, 255, 0.88);
+}
+.welcome-step-extra {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.welcome-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 10px;
+  color: #0b1f47;
+  font-size: 13px;
+  font-weight: 700;
+  animation: welcome-bob 3.2s ease-in-out infinite;
+}
+.welcome-chip-text {
+  background: #ffc93c;
+  rotate: -4deg;
+}
+.welcome-chip-photo {
+  background: #8fe5d6;
+  rotate: 3deg;
+  animation-delay: 0.8s;
+}
+.welcome-chip-file {
+  background: #ffffff;
+  border: 1.5px solid #c9dafc;
+  rotate: -2deg;
+  animation-delay: 1.6s;
+}
+@keyframes welcome-bob {
+  0%,
+  100% {
+    translate: 0 0;
+  }
+  50% {
+    translate: 0 -5px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .welcome-chip {
+    animation: none;
+  }
+}
+.welcome-step-lines {
+  flex-direction: column;
+  gap: 6px;
+}
+.welcome-step-lines span {
+  display: block;
+  height: 8px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.5);
+}
+.welcome-step-lines span:nth-child(1) {
+  width: 82%;
+}
+.welcome-step-lines span:nth-child(2) {
+  width: 64%;
+  opacity: 0.7;
+}
+.welcome-step-lines span:nth-child(3) {
+  width: 46%;
+  opacity: 0.5;
+}
+.welcome-step-actions span {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+  background: var(--welcome-panel);
+  color: var(--welcome-accent);
+}
+/* A phone shows each step as one compact row: icon, then words. */
+@media (max-width: 560px) {
+  .welcome-steps {
+    padding: 18px;
+  }
+  .welcome-steps ol {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .welcome-step {
+    flex-direction: row;
+    align-items: center;
+    gap: 14px;
+    padding: 14px;
+    border-radius: 18px;
+  }
+  .welcome-step-number,
+  .welcome-step-extra {
+    display: none;
+  }
+  .welcome-step-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 14px;
+  }
+  .welcome-step-text h3 {
+    font-size: 16px;
+  }
+}
+.entry-page-welcome .entry-footer {
+  padding-top: 20px;
+  border-top: 1px solid var(--welcome-panel);
+  margin-top: 0;
+}
+.entry-private {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+}
+
+/* ----- The sign-in card's own parts -------------------------------------- */
+.entry-card > .entry-content:first-child {
+  margin-top: 0;
+}
+.entry-card .login-content {
+  gap: 18px;
+}
+.login-head {
+  display: grid;
+  gap: 6px;
+}
+.login-head h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 30px;
+  font-weight: 900;
+  line-height: 1.1;
+}
+.login-head .entry-description {
+  margin: 0;
+}
+.login-tabs {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  border: 0;
+  padding: 4px;
+  border-radius: 16px;
+  background: #0043b8;
+}
+.login-tabs button {
+  flex: 1 1 0;
+  min-height: 44px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: #ffffff;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.login-tabs button[aria-pressed='true'] {
+  background: #ffffff;
+  color: #0043b8;
+  font-weight: 800;
+  box-shadow: 0 4px 10px rgba(0, 20, 80, 0.25);
+}
+.login-provider {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 54px;
+  border: 0;
+  border-radius: 18px;
+  background: #ffffff;
+  color: #0b1f47;
+  font: inherit;
+  font-size: 16px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 8px 18px rgba(0, 30, 120, 0.25);
+}
+.login-provider:hover {
+  background: #f1f5ff;
+}
+.entry-card .login-form {
+  gap: 8px;
+}
+.entry-card .login-form label {
+  margin-top: 6px;
+  font-size: 14px;
+  font-weight: 700;
+}
+.entry-card .login-form label:first-child {
+  margin-top: 0;
+}
+.login-password {
+  position: relative;
+}
+.login-password input {
+  padding-right: 56px;
+}
+.login-reveal {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  translate: 0 -50%;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: #0043b8;
+  cursor: pointer;
+}
+/* The card's white focus ring would vanish against the white field. */
+.entry-card .login-reveal:focus-visible {
+  outline-color: #0043b8;
+  outline-offset: -3px;
+}
+.entry-card .login-submit {
+  gap: 10px;
+  margin-top: 10px;
+  background: #ffc93c;
+  color: #0b1f47;
+  font-weight: 800;
+}
+.entry-card .login-submit:hover {
+  background: #ffd666;
+}
+.login-hint {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+}
+.entry-card .login-error {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: #ffffff;
+  color: #b42318;
+  font-weight: 600;
+}
+
 /* ----- Dialogs, sheets and the pages that were not redesigned ------------ */
 [data-slot='dialog-content'],
 [data-slot='alert-dialog-content'],

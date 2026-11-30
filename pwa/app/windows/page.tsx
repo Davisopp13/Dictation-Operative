@@ -1,6 +1,6 @@
 import Link from 'next/link';
 import { ArrowLeft, ArrowRight, Download, Keyboard, Monitor } from 'lucide-react';
-import { getUser, signInPath } from '@/app/auth';
+import { getUser } from '@/app/auth';
 import { SignedOut } from '@/app/signed-out';
 import { WINDOWS_VERSION } from '@/lib/windows-release';
 
@@ -8,7 +8,7 @@ export const dynamic = 'force-dynamic';
 export const metadata = { title: 'Legacy Windows test app — Catch-all Desk' };
 
 export default async function WindowsSetup() {
-  if (!(await getUser())) return <SignedOut signInPath={signInPath('/windows')} />;
+  if (!(await getUser())) return <SignedOut returnTo="/windows" />;
   return (
     <main className="windows-setup">
       <Link href="/" className="navigation-button">
