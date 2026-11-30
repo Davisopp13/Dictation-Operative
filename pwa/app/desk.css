@@ -1670,7 +1670,9 @@ h3 {
   color: #ffffff;
   box-shadow: 0 16px 36px rgba(0, 86, 228, 0.3);
 }
-.entry-card a {
+/* Plain links in the blue card are white. The primary button is a white
+   pill, so it keeps its own blue text (--primary-foreground). */
+.entry-card a:not(.entry-primary) {
   color: #ffffff;
 }
 .entry-card input {
