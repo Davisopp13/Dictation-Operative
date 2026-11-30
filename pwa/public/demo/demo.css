@@ -177,3 +177,8 @@ h1, h2 { font-family: var(--display); }
 }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; } }
+
+/* Embedded in the portfolio's test-drive stage: the stage supplies the frame, title and reset. */
+.embed .try-page { width: 100%; min-height: 100vh; margin: 0; border: 0; border-radius: 0; box-shadow: none; }
+.embed .try-bar, .embed .try-footer { display: none; }
+.embed .product-demo { min-height: 100vh; }
