@@ -86,6 +86,11 @@ Open the printed local URL. `DEV_USER_EMAIL` in `.dev.vars` stands in for a
 signed-in user on localhost only. To exercise real sign-in locally, set
 `BETTER_AUTH_SECRET` and `BETTER_AUTH_URL`.
 
+Also set `WORKSPACE_WRITE_FENCE=off` in `.dev.vars`. The release write fence is
+on by default and needs a control table that only the production database has;
+without the override, Desk and Piles fail to load locally with a 500. See
+[`maintenance/release-write-fence.md`](maintenance/release-write-fence.md).
+
 For local multi-worker development, set `DO_SYNC_RELAY_CONFIG` to the sync
 relay's `wrangler.jsonc` path before `npm run dev`.
 
