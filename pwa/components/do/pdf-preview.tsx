@@ -7,6 +7,7 @@ import type {
 } from 'pdfjs-dist';
 import { ChevronLeft, ChevronRight, Printer } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { Select } from '@/components/ui/select';
 import { PrintControls } from './document-print';
 import { pdfRuntime, pageViewport } from '@/lib/pdf';
 
@@ -183,16 +184,18 @@ export function PdfPreview({ url, name }: { url: string; name: string }) {
             >
               <ChevronRight aria-hidden="true" />
             </Button>
-            <label>
+            <label htmlFor="pdf-zoom">
               Zoom
-              <select
-                value={zoom}
-                onChange={(event) => setZoom(Number(event.target.value))}
-              >
-                <option value={1}>Fit width</option>
-                <option value={1.5}>150%</option>
-                <option value={2}>200%</option>
-              </select>
+              <Select
+                id="pdf-zoom"
+                value={String(zoom)}
+                onValueChange={(next) => setZoom(Number(next))}
+                options={[
+                  { value: '1', label: 'Fit width' },
+                  { value: '1.5', label: '150%' },
+                  { value: '2', label: '200%' },
+                ]}
+              />
             </label>
             <Button
               variant="outline"

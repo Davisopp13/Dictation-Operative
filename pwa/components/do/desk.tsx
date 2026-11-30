@@ -111,6 +111,7 @@ import {
   CONTENT_FILE_LIMIT,
   type ContentItem,
 } from '@/lib/content-model';
+import { Select } from '@/components/ui/select';
 import { imagePayload, writeClipboard } from '@/lib/sync/clipboard';
 import { DocumentScanner } from './document-scanner';
 import { PdfPreview } from './pdf-preview';
@@ -747,19 +748,18 @@ function PileForm({
       {duplicates.includes(name.trim()) && (
         <p>A pile already uses this name. Duplicate names are allowed.</p>
       )}
-      <label>
+      <label htmlFor="pile-color">
         Color
-        <select
+        <Select
+          id="pile-color"
           value={color}
           disabled={busy || sent}
-          onChange={(e) => setColor(e.target.value)}
-        >
-          {colors.map((c) => (
-            <option key={c} value={c}>
-              {c[0].toUpperCase() + c.slice(1)}
-            </option>
-          ))}
-        </select>
+          onValueChange={setColor}
+          options={colors.map((c) => ({
+            value: c,
+            label: c[0].toUpperCase() + c.slice(1),
+          }))}
+        />
       </label>
       {refs.length > 0 && (
         <p>
@@ -3872,14 +3872,40 @@ function CatchPanel({
   async function paste() {
     setError('');
     try {
-      const value = await navigator.clipboard.readText();
-      if (!value) throw new RangeError('Your clipboard has no text to paste.');
-      if (value.length > 20000)
-        throw new RangeError(
-          'That’s too long to paste here. Keep it under 20,000 characters.',
-        );
-      setText(value);
-      field.current?.focus();
+      // Prefer the rich clipboard so copied images work; fall back to text.
+      if (typeof navigator.clipboard?.read === 'function') {
+        let items: ClipboardItem[] = [];
+        try {
+          items = await navigator.clipboard.read();
+        } catch {
+          items = [];
+        }
+        const files: File[] = [];
+        for (const item of items) {
+          const type = item.types.find((t) => t.startsWith('image/'));
+          if (!type) continue;
+          const blob = await item.getType(type);
+          const ext = type.split('/')[1]?.split('+')[0] || 'png';
+          files.push(
+            new File([blob], `Pasted image ${files.length + 1}.${ext}`, {
+              type,
+            }),
+          );
+        }
+        if (files.length) {
+          await uploadAll(files);
+          return;
+        }
+        for (const item of items) {
+          if (!item.types.includes('text/plain')) continue;
+          const value = await (await item.getType('text/plain')).text();
+          if (value) {
+            setPastedText(value);
+            return;
+          }
+        }
+      }
+      setPastedText(await navigator.clipboard.readText());
     } catch (e) {
       setError(
         e instanceof RangeError
@@ -3887,6 +3913,15 @@ function CatchPanel({
           : 'Paste straight into the box with your keyboard or touch menu.',
       );
     }
+  }
+  function setPastedText(value: string) {
+    if (!value) throw new RangeError('Your clipboard has nothing to paste.');
+    if (value.length > 20000)
+      throw new RangeError(
+        'That’s too long to paste here. Keep it under 20,000 characters.',
+      );
+    setText(value);
+    field.current?.focus();
   }
   async function upload(file: File, asDocument = false): Promise<boolean> {
     if (working.current || failed.length) return false;
@@ -4080,19 +4115,16 @@ function CatchPanel({
         <div className="dk-capture-row">
           <label htmlFor="capture-pile" className="dk-destination">
             <span>Pile</span>
-            <select
+            <Select
               id="capture-pile"
               value={destination}
               disabled={locked}
-              onChange={(e) => setDestination(e.target.value)}
-            >
-              <option value="">None, just Desk</option>
-              {piles.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+              onValueChange={setDestination}
+              options={[
+                { value: '', label: 'None, just Desk' },
+                ...piles.map((p) => ({ value: p.id, label: p.name })),
+              ]}
+            />
           </label>
           <Button type="submit" disabled={locked || !text.trim()}>
             {busy && !status ? 'Saving…' : link.url ? 'Save link' : 'Save'}
