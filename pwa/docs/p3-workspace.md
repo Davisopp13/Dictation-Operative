@@ -93,7 +93,8 @@ remain valid. History stores page/pile identity, not source contents. Account-ke
 providers reset selections, retries, notifications and pending reads on remount.
 
 Desk reads preserve server sortTime order and paginate 40 at a time. A stale cursor
-restarts the listing and clears selection. It has no unified search. Existing
+restarts the listing and clears selection. Unified search and filters were added
+later (see the README's Navigation entry); unfiltered cursors are unchanged. Existing
 Clipboard/Documents filters remain. Selection preserves choice order; new-pile
 creation is atomic with at most 50 references, never truncated. Membership writes
 are serialized, retain exact uncertain requests and exclude confirmed steps from

@@ -248,6 +248,8 @@ type DeskCursor = {
   time: number;
   kind: ItemReference['kind'];
   id: string;
+  /** Filter fingerprint; absent on unfiltered cursors from earlier builds. */
+  f?: string;
 };
 function decode(value: string | null, owner: string): DeskCursor | null {
   if (!value) return null;
@@ -261,7 +263,8 @@ function decode(value: string | null, owner: string): DeskCursor | null {
       c.owner !== owner ||
       !Number.isSafeInteger(c.revision) ||
       c.revision < 0 ||
-      !Number.isSafeInteger(c.time)
+      !Number.isSafeInteger(c.time) ||
+      (c.f !== undefined && typeof c.f !== 'string')
     )
       throw Error();
     itemReference(c);
@@ -270,13 +273,78 @@ function decode(value: string | null, owner: string): DeskCursor | null {
     throw new AppError('Invalid shared item cursor.');
   }
 }
-export async function listSharedItems(db: D1Database, owner: string, url: URL) {
-  // Unified search is S1; reject ignored filters instead of implying broad search.
+
+/** Desk filters. `type` narrows by what an item is; `source` by where it is stored. */
+export const itemTypes = ['text', 'image', 'file', 'link'] as const;
+export const itemSources = ['clipboard', 'documents'] as const;
+export type ItemFilters = {
+  q: string;
+  type: (typeof itemTypes)[number] | '';
+  source: (typeof itemSources)[number] | '';
+  pinned: boolean;
+};
+export function itemFilters(url: URL): ItemFilters {
   for (const key of url.searchParams.keys())
-    if (!['cursor', 'limit'].includes(key))
+    if (!['cursor', 'limit', 'q', 'type', 'source', 'pinned'].includes(key))
       throw new AppError('Unsupported shared item filter.');
+  const q = (url.searchParams.get('q') ?? '').trim();
+  if (q.length > 200 || q.includes('\0'))
+    throw new AppError('Search must stay under 200 characters.');
+  const type = url.searchParams.get('type') ?? '';
+  if (type && !(itemTypes as readonly string[]).includes(type))
+    throw new AppError('Unknown item type filter.');
+  const source = url.searchParams.get('source') ?? '';
+  if (source && !(itemSources as readonly string[]).includes(source))
+    throw new AppError('Unknown item source filter.');
+  const pinned = url.searchParams.get('pinned') ?? '';
+  if (pinned && pinned !== 'true' && pinned !== 'false')
+    throw new AppError('Pinned filter must be true or false.');
+  return {
+    q,
+    type: type as ItemFilters['type'],
+    source: source as ItemFilters['source'],
+    pinned: pinned === 'true',
+  };
+}
+const filterKey = (f: ItemFilters) =>
+  f.q || f.type || f.source || f.pinned
+    ? JSON.stringify([f.q, f.type, f.source, f.pinned])
+    : undefined;
+/** LIKE pattern with `!` as the escape, matching the Clipboard text search. */
+const contains = (q: string) => `%${q.replace(/[!%_]/g, (c) => '!' + c)}%`;
+// Text matches its title, whole body, original, collection and tags; other
+// sources their name, filename and link. Any item also matches by the name of
+// a pile it is actively in. All bound; LIKE is case-insensitive for ASCII.
+const searchSQL = `(?='' OR (kind='text' AND EXISTS(SELECT 1 FROM clips c WHERE c.owner=items.owner AND c.id=items.id AND (c.title LIKE ? ESCAPE '!' OR c.content LIKE ? ESCAPE '!' OR c.original LIKE ? ESCAPE '!' OR c.collection LIKE ? ESCAPE '!' OR c.tags LIKE ? ESCAPE '!')))
+ OR (kind<>'text' AND (name LIKE ? ESCAPE '!' OR filename LIKE ? ESCAPE '!' OR url LIKE ? ESCAPE '!'))
+ OR EXISTS(SELECT 1 FROM pile_members m JOIN piles p ON p.id=m.pile_id AND p.owner=m.owner WHERE m.owner=items.owner AND m.kind=items.kind AND m.item_id=items.id AND m.active=1 AND p.name LIKE ? ESCAPE '!'))`;
+const filterSQL = `${searchSQL}
+ AND (?='' OR (?='text' AND kind='text') OR (?='image' AND kind='image') OR (?='file' AND kind='document' AND contentKind='file') OR (?='link' AND kind='document' AND contentKind='link'))
+ AND (?='' OR (?='clipboard' AND kind IN ('text','image')) OR (?='documents' AND kind='document'))
+ AND (?=0 OR pinned=1)`;
+const filterBindings = (f: ItemFilters) => {
+  const like = contains(f.q);
+  return [
+    f.q,
+    ...Array<string>(9).fill(like),
+    f.type,
+    f.type,
+    f.type,
+    f.type,
+    f.type,
+    f.source,
+    f.source,
+    f.source,
+    f.pinned ? 1 : 0,
+  ];
+};
+export async function listSharedItems(db: D1Database, owner: string, url: URL) {
+  const filters = itemFilters(url),
+    key = filterKey(filters);
   const limit = pageLimit(url.searchParams.get('limit')),
     cursor = decode(url.searchParams.get('cursor'), owner);
+  if (cursor && cursor.f !== key)
+    throw new AppError('This cursor belongs to a different search or filter.');
   const [revisionResult, rows] = await db.batch([
     db
       .prepare(
@@ -285,7 +353,7 @@ export async function listSharedItems(db: D1Database, owner: string, url: URL) {
       .bind(owner),
     db
       .prepare(
-        `${itemCTE} SELECT * FROM items WHERE owner=? AND (?=0 OR (sortTime,kind,id)<(?,?,?)) ORDER BY sortTime DESC,kind DESC,id DESC LIMIT ?`,
+        `${itemCTE} SELECT * FROM items WHERE owner=? AND (?=0 OR (sortTime,kind,id)<(?,?,?)) AND ${filterSQL} ORDER BY sortTime DESC,kind DESC,id DESC LIMIT ?`,
       )
       .bind(
         owner,
@@ -293,6 +361,7 @@ export async function listSharedItems(db: D1Database, owner: string, url: URL) {
         cursor?.time ?? 0,
         cursor?.kind ?? '',
         cursor?.id ?? '',
+        ...filterBindings(filters),
         limit + 1,
       ),
   ]);
@@ -315,6 +384,7 @@ export async function listSharedItems(db: D1Database, owner: string, url: URL) {
               time: last.sortTime,
               kind: last.kind,
               id: last.id,
+              ...(key === undefined ? {} : { f: key }),
             }),
           ),
         )

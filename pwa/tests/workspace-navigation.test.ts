@@ -190,3 +190,25 @@ void test('blocked browser storage does not break navigation or silently report 
     /Could not save your start page/,
   );
 });
+
+void test('Clipboard and Documents open Desk filtered to that source', async () => {
+  const { deskEntry, startPages } = await import('../lib/workspace-navigation');
+  assert.deepEqual(deskEntry('clipboard'), {
+    view: 'desk',
+    source: 'clipboard',
+  });
+  assert.deepEqual(deskEntry('content'), { view: 'desk', source: 'documents' });
+  assert.deepEqual(deskEntry('desk'), { view: 'desk', source: '' });
+  assert.deepEqual(deskEntry('piles'), { view: 'piles', source: '' });
+  assert.deepEqual(
+    startPages.map((page) => page.value),
+    ['desk', 'piles'],
+  );
+  // A retired page saved long ago still lands on Desk's Clipboard filter.
+  const env = browser();
+  env.localStorage.setItem('do-start-page:alice', 'capture');
+  assert.deepEqual(deskEntry(readWorkspaceNavigation('alice', env).view), {
+    view: 'desk',
+    source: 'clipboard',
+  });
+});

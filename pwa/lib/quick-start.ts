@@ -5,21 +5,21 @@ export const quickStart = {
   steps: [
     {
       title: 'Bring it in',
-      caption: 'Paste, type, or upload.',
-      body: 'In Clipboard, paste or type text and choose Save to Clipboard, or paste or upload an image. In Documents, add files or a Google Docs or Sheets link.',
-      tip: 'Paste from clipboard fills the text box for you when your browser allows it.',
+      caption: 'Paste, write, add, or scan.',
+      body: 'Tap the mint + to paste or write a note, add files, or scan paper. Paste a link and it is saved as a link. Everything lands on Desk.',
+      tip: 'On a computer you can paste anywhere on the page to start.',
     },
     {
       title: 'Keep it handy',
       caption: 'Find it again quickly.',
-      body: 'Pin anything you reuse. Search by words, image names, or file names. Give saved text a collection and tags, then filter by them.',
-      tip: 'Daily Clipboard cleanup is optional. When it is on, pinned items and Documents are never removed.',
+      body: 'Search Desk for words in notes, file names, links, and pile names. Pin anything you reuse, and gather related things into piles.',
+      tip: 'Daily cleanup is optional. When it is on, pinned items, anything in a pile, and files and links are never removed.',
     },
     {
       title: 'Take it out',
       caption: 'Use it anywhere.',
       body: 'Sign in on another device and your items are there. Copy text, share it, download images and files, or export your saved text as a backup.',
-      tip: 'Clipboard refreshes every few seconds while the app is open.',
+      tip: 'Desk refreshes every few seconds while the app is open.',
     },
   ],
   sync: 'For a one-off handoff that is never saved, open Sync, create a pairing code, enter it on the other device, compare the confirmation codes, and approve. Then choose Send clipboard or Receive latest.',

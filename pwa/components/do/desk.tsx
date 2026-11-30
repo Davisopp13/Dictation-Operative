@@ -4,6 +4,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -11,16 +12,69 @@ import {
   type PointerEvent,
 } from 'react';
 import Image from 'next/image';
+import {
+  ArrowLeft,
+  ArrowUpToLine,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  ClipboardPaste,
+  Copy,
+  Download,
+  ExternalLink,
+  File as FileIcon,
+  FileText,
+  Film,
+  FolderPlus,
+  Image as ImageIcon,
+  Layers,
+  Link2,
+  ListChecks,
+  MoreHorizontal,
+  Music,
+  Pencil,
+  Pin,
+  PinOff,
+  Plus,
+  RefreshCw,
+  ScanLine,
+  Search,
+  SlidersHorizontal,
+  StickyNote,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { toast } from '@/components/ui/toast';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
 import {
   Dialog,
   DialogContent,
   DialogTitle,
   DialogDescription,
 } from '@/components/ui/dialog';
-import { api, post, errorMessage, APIError } from '@/lib/client';
+import {
+  Menu,
+  MenuTrigger,
+  MenuContent,
+  MenuItem,
+  MenuLinkItem,
+  MenuSeparator,
+  MenuGroup,
+  MenuLabel,
+  MenuRadioGroup,
+  MenuRadioItem,
+} from '@/components/ui/menu';
+import {
+  api,
+  post,
+  errorMessage,
+  APIError,
+  workspaceRevision,
+} from '@/lib/client';
+import { watchVisibleList } from '@/lib/live-list';
 import {
   Intent,
   MembershipBatch,
@@ -43,8 +97,13 @@ import {
   type PileDropPlan,
   type PileDropTarget,
 } from '@/lib/pile-gestures';
-import type { SharedItem, ItemReference } from '@/lib/shared-items';
+import type {
+  SharedItem,
+  ItemReference,
+  CleanupStatus,
+} from '@/lib/shared-items';
 import type { Clip } from '@/lib/domain';
+import type { DeskSource } from '@/lib/workspace-navigation';
 import {
   contentLink,
   contentProvider,
@@ -53,7 +112,6 @@ import {
   type ContentItem,
 } from '@/lib/content-model';
 import { imagePayload, writeClipboard } from '@/lib/sync/clipboard';
-import { ClipboardText } from './clipboard-text';
 import { DocumentScanner } from './document-scanner';
 import { PdfPreview } from './pdf-preview';
 import { DocumentPrintButton } from './document-print';
@@ -69,9 +127,342 @@ type DeskContext = {
   details: (item: SharedItem) => void;
   removed: (undo: RemovalUndo) => void;
   added: (undo: AdditionUndo) => void;
+  /** Keys saved from this tab, highlighted briefly when they reach Desk. */
+  justSaved: ReadonlySet<string>;
+  saved: (ref: ItemReference) => void;
+  /** Counts captures from this tab, so Desk can show what was just added. */
+  captures: number;
+  caught: () => void;
+  copyText: (text: string) => Promise<void>;
+  remove: (item: SharedItem) => void;
 };
 const Context = createContext<DeskContext | null>(null);
 export const useDesk = () => useContext(Context)!;
+
+/* ----- Plain-language retention ------------------------------------------ */
+
+export function when(time: number) {
+  return new Date(time).toLocaleString(undefined, {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+export function keptBecause(reason: NonNullable<CleanupStatus['reason']>) {
+  switch (reason) {
+    case 'pinned':
+      return 'Pinned, so it stays until you delete it.';
+    case 'pile':
+      return 'In a pile, so it stays until you delete it.';
+    case 'document':
+      return 'Files and links stay until you delete them.';
+    case 'collection_pending':
+      return 'Kept while its older collection moves into a pile.';
+    case 'history':
+    case 'legacy':
+      return 'Saved before daily cleanup existed, so it stays.';
+    default:
+      return 'Kept until you delete it.';
+  }
+}
+/** Saved or Temporary, exactly as the server reports cleanup. */
+export function Retention({
+  item,
+  detailed = false,
+}: {
+  item: SharedItem;
+  detailed?: boolean;
+}) {
+  const { eligible, clearsAt, reason } = item.cleanup;
+  if (eligible && clearsAt)
+    return detailed ? (
+      <p className="dk-retention is-temporary">
+        <strong>Temporary.</strong> Daily cleanup clears it {when(clearsAt)}.
+        Pin it or add it to a pile to keep it.
+      </p>
+    ) : (
+      <span
+        className="dk-badge is-temporary"
+        title={`Clears ${when(clearsAt)} unless pinned or added to a pile`}
+      >
+        Temporary
+      </span>
+    );
+  if (!detailed) return null;
+  return (
+    <p className="dk-retention">
+      <strong>Saved.</strong>{' '}
+      {reason
+        ? keptBecause(reason)
+        : 'Daily cleanup is off, so it stays until you delete it.'}
+    </p>
+  );
+}
+export function PileChips({ item }: { item: SharedItem }) {
+  if (!item.piles.length) return null;
+  return (
+    <ul className="dk-pile-chips" aria-label="Piles">
+      {item.piles.map((p) => (
+        <li className={`dk-pile-chip p3-${p.color}`} key={p.id}>
+          {p.name}
+        </li>
+      ))}
+    </ul>
+  );
+}
+/** Piles and retention for a source opened outside Desk (the text editor). */
+export function ItemOrganization({
+  refValue,
+  revision,
+}: {
+  refValue: ItemReference;
+  revision?: number;
+}) {
+  const desk = useDesk(),
+    [item, setItem] = useState<SharedItem | null>(null),
+    [error, setError] = useState(false);
+  const { kind, id } = refValue;
+  useEffect(() => {
+    const c = new AbortController();
+    api<SharedItem>(itemPath({ kind, id }), { signal: c.signal })
+      .then((value) => {
+        setItem(value);
+        setError(false);
+      })
+      .catch(() => {
+        if (!c.signal.aborted) {
+          setItem(null);
+          setError(true);
+        }
+      });
+    return () => c.abort();
+  }, [kind, id, revision, desk.epoch]);
+  return (
+    <div className="p3-organization">
+      {item && <PileChips item={item} />}
+      {item && <Retention item={item} detailed />}
+      {error && <small>Couldn’t check piles right now.</small>}
+      {item?.contentKind === 'link' && (
+        <Button variant="outline" onClick={() => desk.details(item)}>
+          <Pencil aria-hidden="true" /> Edit link
+        </Button>
+      )}
+      <Button variant="outline" onClick={() => desk.membership([{ kind, id }])}>
+        <FolderPlus aria-hidden="true" /> Add to pile
+      </Button>
+    </div>
+  );
+}
+
+export function DeskProvider({ children }: { children: ReactNode }) {
+  const [epoch, setEpoch] = useState(0),
+    [refs, setRefs] = useState<ItemReference[] | null>(null),
+    [progress, setProgress] = useState(false);
+  const [catchTarget, setCatchTarget] = useState<{
+    pile?: Pile;
+    initialText?: string;
+    initialFiles?: File[];
+  } | null>(null);
+  const [undos, setUndos] = useState<Undo[]>([]);
+  const [details, setDetails] = useState<SharedItem | null>(null);
+  const [deleting, setDeleting] = useState<SharedItem | null>(null);
+  const [copyFallback, setCopyFallback] = useState<string | null>(null);
+  const [justSaved, setJustSaved] = useState<ReadonlySet<string>>(new Set());
+  const [captures, setCaptures] = useState(0);
+  const caught = useCallback(() => setCaptures((n) => n + 1), []);
+  const blocking = !!(catchTarget || refs || details || deleting || progress);
+  useEffect(() => {
+    // Pasting anywhere outside a field starts a capture with that content.
+    const paste = (event: ClipboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        blocking ||
+        document.querySelector(
+          '[data-slot=dialog-content],[data-slot=sheet-content]',
+        ) ||
+        target?.closest('input,textarea,[contenteditable="true"]')
+      )
+        return;
+      const files = [...(event.clipboardData?.files ?? [])];
+      if (files.length) {
+        event.preventDefault();
+        setCatchTarget({ initialFiles: files });
+        return;
+      }
+      const text = event.clipboardData?.getData('text/plain');
+      if (text && text.length <= 20000) {
+        event.preventDefault();
+        setCatchTarget({ initialText: text });
+      }
+    };
+    document.addEventListener('paste', paste);
+    return () => document.removeEventListener('paste', paste);
+  }, [blocking]);
+  const refresh = useCallback(() => setEpoch((n) => n + 1), []);
+  const saved = useCallback((ref: ItemReference) => {
+    const key = keyOf(ref);
+    setJustSaved((old) => new Set([...old, key]));
+    window.setTimeout(
+      () =>
+        setJustSaved((old) => {
+          const next = new Set(old);
+          next.delete(key);
+          return next;
+        }),
+      4000,
+    );
+  }, []);
+  const copyText = useCallback(async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.add({ title: 'Copied', type: 'success' });
+    } catch {
+      setCopyFallback(text);
+    }
+  }, []);
+  const value = useMemo(
+    () => ({
+      epoch,
+      refresh,
+      membership: setRefs,
+      progress: () => setProgress(true),
+      catchInto: (pile?: Pile) => setCatchTarget({ pile }),
+      details: setDetails,
+      removed: (undo: RemovalUndo) => setUndos((current) => [...current, undo]),
+      added: (undo: AdditionUndo) => setUndos((current) => [...current, undo]),
+      justSaved,
+      saved,
+      captures,
+      caught,
+      copyText,
+      remove: setDeleting,
+    }),
+    [epoch, refresh, justSaved, saved, captures, caught, copyText],
+  );
+  return (
+    <Context.Provider value={value}>
+      {children}
+      <section className="p3-undo-stack" aria-label="Recent changes">
+        {undos.map((undo) => (
+          <UndoNotice
+            key={
+              undo.kind === 'remove'
+                ? undo.operationId
+                : `${undo.kind}:${undo.pile.id}`
+            }
+            undo={undo}
+            onDone={() =>
+              setUndos((current) =>
+                current.filter((candidate) => candidate !== undo),
+              )
+            }
+          />
+        ))}
+      </section>
+      {refs && <MembershipDialog refs={refs} onClose={() => setRefs(null)} />}
+      {details && (
+        <ItemPreview item={details} onClose={() => setDetails(null)} />
+      )}
+      {deleting && (
+        <DeleteItemDialog item={deleting} onClose={() => setDeleting(null)} />
+      )}
+      {progress && <BackfillDialog onClose={() => setProgress(false)} />}
+      {catchTarget && (
+        <CatchPanel
+          pile={catchTarget.pile}
+          initialText={catchTarget.initialText}
+          initialFiles={catchTarget.initialFiles}
+          onClose={() => setCatchTarget(null)}
+        />
+      )}
+      <Dialog
+        open={copyFallback !== null}
+        onOpenChange={(open) => {
+          if (!open) setCopyFallback(null);
+        }}
+      >
+        <DialogContent>
+          <DialogTitle>Copy your text</DialogTitle>
+          <DialogDescription>
+            This browser blocked copying. Select the text below and copy it.
+          </DialogDescription>
+          <Textarea
+            aria-label="Text to copy"
+            className="field"
+            readOnly
+            value={copyFallback ?? ''}
+            onFocus={(e) => e.target.select()}
+          />
+        </DialogContent>
+      </Dialog>
+    </Context.Provider>
+  );
+}
+
+function DeleteItemDialog({
+  item,
+  onClose,
+}: {
+  item: SharedItem;
+  onClose: () => void;
+}) {
+  const desk = useDesk(),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState('');
+  async function remove() {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      await api(
+        sourcePath(item.ref) +
+          (item.ref.kind === 'text' ? `?revision=${item.revision}` : ''),
+        { method: 'DELETE' },
+      );
+      toast.add({ title: 'Deleted', type: 'success' });
+      desk.refresh();
+      onClose();
+    } catch (e) {
+      setError(
+        isConflict(e)
+          ? 'It changed on another device. Close, check it, and try again.'
+          : errorMessage(e),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <Modal
+      title={`Delete “${item.name || 'this item'}”?`}
+      description={
+        item.contentKind === 'link'
+          ? 'Deletes this saved link, not the website. This can’t be undone.'
+          : `Deletes it from Desk${item.piles.length ? ' and every pile' : ''}. This can’t be undone.`
+      }
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+    >
+      <ErrorText error={error} />
+      <div className="actions">
+        <Button
+          variant="destructive"
+          disabled={busy}
+          onClick={() => void remove()}
+        >
+          <Trash2 aria-hidden="true" /> {busy ? 'Deleting…' : 'Delete'}
+        </Button>
+        <Button variant="outline" disabled={busy} onClick={onClose}>
+          Keep it
+        </Button>
+      </div>
+    </Modal>
+  );
+}
+
 function ErrorText({ error }: { error: string }) {
   return error ? (
     <p role="alert" className="text-destructive break-words">
@@ -142,149 +533,6 @@ function Modal({
     </Dialog>
   );
 }
-export function Protection({ item }: { item: SharedItem }) {
-  const { progress } = useDesk();
-  return (
-    <div className="p3-protection">
-      {item.piles.map((p) => (
-        <span className={`p3-chip p3-${p.color}`} key={p.id}>
-          {p.name}
-        </span>
-      ))}
-      {item.organization?.pending && (
-        <button className="text-link" onClick={progress}>
-          ⓘ Collection pending
-        </button>
-      )}
-      {item.organization?.state === 'suppressed_settled' && (
-        <span>Automatic collection linking disabled</span>
-      )}
-      <small>
-        {item.cleanup.eligible && item.cleanup.clearsAt
-          ? `Clears ${new Date(item.cleanup.clearsAt).toLocaleString()}`
-          : item.cleanup.reason === 'collection_pending'
-            ? 'Held from daily cleanup while collection is pending.'
-            : item.cleanup.reason
-              ? `Kept: ${item.cleanup.reason.replaceAll('_', ' ')}`
-              : 'Daily cleanup is off.'}
-      </small>
-    </div>
-  );
-}
-/** Existing store cards participate without taking over their filters/editor. */
-export function ItemOrganization({
-  refValue,
-  revision,
-}: {
-  refValue: ItemReference;
-  revision?: number;
-}) {
-  const desk = useDesk(),
-    [item, setItem] = useState<SharedItem | null>(null),
-    [error, setError] = useState(false);
-  const { kind, id } = refValue;
-  useEffect(() => {
-    const c = new AbortController();
-    api<SharedItem>(itemPath({ kind, id }), { signal: c.signal })
-      .then((value) => {
-        setItem(value);
-        setError(false);
-      })
-      .catch(() => {
-        if (!c.signal.aborted) {
-          setItem(null);
-          setError(true);
-        }
-      });
-    return () => c.abort();
-  }, [kind, id, revision, desk.epoch]);
-  return (
-    <div className="p3-organization">
-      {item && <Protection item={item} />}{' '}
-      {error && <small>Organization status unavailable.</small>}
-      {item?.contentKind === 'link' && (
-        <Button variant="outline" onClick={() => desk.details(item)}>
-          Edit link / details
-        </Button>
-      )}
-      <Button variant="outline" onClick={() => desk.membership([{ kind, id }])}>
-        Add to pile / memberships
-      </Button>
-    </div>
-  );
-}
-
-export function DeskProvider({ children }: { children: ReactNode }) {
-  const [epoch, setEpoch] = useState(0),
-    [refs, setRefs] = useState<ItemReference[] | null>(null),
-    [progress, setProgress] = useState(false);
-  const [catchTarget, setCatchTarget] = useState<{
-    pile?: Pile;
-    initialText?: string;
-  } | null>(null);
-  const [undos, setUndos] = useState<Undo[]>([]);
-  const [details, setDetails] = useState<SharedItem | null>(null);
-  useEffect(() => {
-    const paste = (event: ClipboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (
-        catchTarget ||
-        target?.closest('input,textarea,[contenteditable="true"]')
-      )
-        return;
-      const text = event.clipboardData?.getData('text/plain');
-      if (text && text.length <= 20000) {
-        event.preventDefault();
-        setCatchTarget({ initialText: text });
-      }
-    };
-    document.addEventListener('paste', paste);
-    return () => document.removeEventListener('paste', paste);
-  }, [catchTarget]);
-  const refresh = useCallback(() => setEpoch((n) => n + 1), []);
-  return (
-    <Context.Provider
-      value={{
-        epoch,
-        refresh,
-        membership: setRefs,
-        progress: () => setProgress(true),
-        catchInto: (pile) => setCatchTarget({ pile }),
-        details: setDetails,
-        removed: (undo) => setUndos((current) => [...current, undo]),
-        added: (undo) => setUndos((current) => [...current, undo]),
-      }}
-    >
-      {children}
-      <section className="p3-undo-stack" aria-label="Removal notifications">
-        {undos.map((undo) => (
-          <UndoNotice
-            key={undo.kind === 'remove' ? undo.operationId : `${undo.kind}:${undo.pile.id}`}
-            undo={undo}
-            onDone={() =>
-              setUndos((current) =>
-                current.filter((candidate) => candidate !== undo),
-              )
-            }
-          />
-        ))}
-      </section>
-      {refs && <MembershipDialog refs={refs} onClose={() => setRefs(null)} />}
-      {details && (
-        <ItemPreview item={details} onClose={() => setDetails(null)} />
-      )}
-      {progress && <BackfillDialog onClose={() => setProgress(false)} />}
-      {catchTarget && (
-        <CatchPanel
-          pile={catchTarget.pile}
-          initialText={catchTarget.initialText}
-          onClose={() => setCatchTarget(null)}
-        />
-      )}
-    </Context.Provider>
-  );
-}
-
 function BackfillDialog({ onClose }: { onClose: () => void }) {
   const { refresh } = useDesk(),
     [status, setStatus] = useState<BackfillStatus | null>(null),
@@ -326,32 +574,14 @@ function BackfillDialog({ onClose }: { onClose: () => void }) {
   }
   return (
     <Modal
-      title="Collection progress"
-      description="Reconcile existing collection organization. This does not copy your sources."
+      title="Move collections into piles"
+      description="Older collection labels on saved text become piles. Nothing is copied or deleted."
       onClose={onClose}
     >
       <p>
-        Pending sources are excluded from daily cleanup. They are not committed
-        members of their collection’s pile. A hold can last indefinitely.
+        Notes still waiting to move are kept safe from daily cleanup. Each
+        Continue moves up to 25 of them into their pile.
       </p>
-      {status ? (
-        <dl className="p3-counts">
-          <dt>Pending</dt>
-          <dd>{status.pending}</dd>
-          <dt>Ready to continue</dt>
-          <dd>{status.ready}</dd>
-          <dt>Pile limit</dt>
-          <dd>{status.pileCapacity}</dd>
-          <dt>Member-slot limit</dt>
-          <dd>{status.memberCapacity}</dd>
-          <dt>Suppressed pending</dt>
-          <dd>{status.suppressedPending}</dd>
-          <dt>Mapped collections</dt>
-          <dd>{status.mappedKeys}</dd>
-        </dl>
-      ) : (
-        <p>Loading status…</p>
-      )}
       {status && (
         <output>
           {status.complete
@@ -361,18 +591,39 @@ function BackfillDialog({ onClose }: { onClose: () => void }) {
               : 'Blocked. Repeating Continue cannot resolve these limits.'}
         </output>
       )}
-      <p>
-        The 100-pile limit includes empty mapped piles. The 500-slot limit
-        includes retained inactive slots: fewer visible members does not
-        guarantee room. Clearing or moving a collection does not release its old
-        slots. Adding to another pile does not resolve pending collection
-        mapping.
-      </p>
-      <p>
-        Suppressed keys never recreate their deleted pile on retry. You can
-        deliberately change an individual Collection or add a manual membership.
-        No automatic data deletion or slot release is offered.
-      </p>
+      <details className="dk-tech">
+        <summary>Technical details</summary>
+        {status ? (
+          <dl className="p3-counts">
+            <dt>Pending</dt>
+            <dd>{status.pending}</dd>
+            <dt>Ready to continue</dt>
+            <dd>{status.ready}</dd>
+            <dt>Pile limit</dt>
+            <dd>{status.pileCapacity}</dd>
+            <dt>Member-slot limit</dt>
+            <dd>{status.memberCapacity}</dd>
+            <dt>Suppressed pending</dt>
+            <dd>{status.suppressedPending}</dd>
+            <dt>Mapped collections</dt>
+            <dd>{status.mappedKeys}</dd>
+          </dl>
+        ) : (
+          <p>Loading status…</p>
+        )}
+        <p>
+          The 100-pile limit includes empty mapped piles. The 500-slot limit
+          includes retained inactive slots: fewer visible members does not
+          guarantee room. Clearing or moving a collection does not release its
+          old slots. Adding to another pile does not resolve pending collection
+          mapping.
+        </p>
+        <p>
+          Suppressed keys never recreate their deleted pile on retry. You can
+          deliberately change an individual Collection or add a manual
+          membership. No automatic data deletion or slot release is offered.
+        </p>
+      </details>
       <ErrorText error={error} />
       <div className="actions">
         <Button
@@ -477,7 +728,7 @@ function PileForm({
       description={
         pile
           ? 'Rename or recolor this pile.'
-          : 'Selected items are added atomically in selection order.'
+          : 'Give your pile a name and a color.'
       }
       onClose={() => {
         if (!busy) onClose();
@@ -510,7 +761,11 @@ function PileForm({
           ))}
         </select>
       </label>
-      <p>{refs.length} selected items</p>
+      {refs.length > 0 && (
+        <p>
+          {refs.length} item{refs.length === 1 ? '' : 's'} will go in this pile.
+        </p>
+      )}
       <ErrorText error={error} />
       <Button disabled={busy || !name.trim()} onClick={() => void save()}>
         {busy
@@ -540,10 +795,39 @@ type AdditionUndo = {
   refs: ItemReference[];
 };
 type Undo = RemovalUndo | AdditionUndo;
+/** A short-lived snackbar. It waits while hovered or focused, and keeps
+ * itself open after a failed Undo so the error can be read. */
 function UndoNotice({ undo, onDone }: { undo: Undo; onDone: () => void }) {
-  if (undo.kind !== 'remove')
-    return <AdditionUndoNotice undo={undo} onDone={onDone} />;
-  return <RemovalUndoNotice undo={undo} onDone={onDone} />;
+  const box = useRef<HTMLDivElement>(null);
+  const done = useRef(onDone);
+  useEffect(() => {
+    done.current = onDone;
+  }, [onDone]);
+  useEffect(() => {
+    let left = undo.kind === 'remove' ? 12000 : 8000;
+    const tick = window.setInterval(() => {
+      const node = box.current;
+      if (
+        !node ||
+        node.matches(':hover') ||
+        node.contains(document.activeElement) ||
+        node.querySelector('[role=alert]')
+      )
+        return;
+      left -= 500;
+      if (left <= 0) done.current();
+    }, 500);
+    return () => window.clearInterval(tick);
+  }, [undo.kind]);
+  return (
+    <div ref={box}>
+      {undo.kind !== 'remove' ? (
+        <AdditionUndoNotice undo={undo} onDone={onDone} />
+      ) : (
+        <RemovalUndoNotice undo={undo} onDone={onDone} />
+      )}
+    </div>
+  );
 }
 function RemovalUndoNotice({
   undo,
@@ -564,8 +848,8 @@ function RemovalUndoNotice({
   return (
     <div className="p3-undo" aria-label="Removal result">
       <output>
-        Removed {undo.itemName} from {undo.pileName}. Source and other
-        memberships remain.
+        Removed {undo.itemName || 'the item'} from {undo.pileName}. It is still
+        on Desk.
       </output>
       <Button
         disabled={busy || stale}
@@ -599,10 +883,11 @@ function RemovalUndoNotice({
             .finally(() => setBusy(false));
         }}
       >
-        Undo removal
+        Undo
       </Button>
       <Button variant="ghost" onClick={finish}>
-        Dismiss
+        <X aria-hidden="true" />
+        <span className="sr-only">Dismiss</span>
       </Button>
       <ErrorText error={error} />
     </div>
@@ -663,14 +948,15 @@ function AdditionUndoNotice({
     <div className="p3-undo" aria-label="Pile addition result">
       <output>
         {undo.kind === 'create'
-          ? `Created ${undo.pile.name}.`
-          : `Added ${undo.refs.length} item${undo.refs.length === 1 ? '' : 's'} to ${undo.pile.name}.`}
+          ? `Started ${undo.pile.name}`
+          : `Added ${undo.refs.length === 1 ? '' : `${undo.refs.length} items `}to ${undo.pile.name}`}
       </output>
       <Button disabled={busy} onClick={() => void revert()}>
         {busy ? 'Undoing…' : 'Undo'}
       </Button>
       <Button variant="ghost" disabled={busy} onClick={onDone}>
-        Dismiss
+        <X aria-hidden="true" />
+        <span className="sr-only">Dismiss</span>
       </Button>
       <ErrorText error={error} />
     </div>
@@ -726,7 +1012,7 @@ function MembershipDialog({
       rows.some((row) => row.workspaceRevision !== list.revision)
     )
       throw new Error(
-        'Workspace changed while reading memberships. Close and reopen to refresh.',
+        'Something changed while loading your piles. Close and reopen to refresh.',
       );
     setPiles(list.piles);
     setItems(rows);
@@ -756,25 +1042,32 @@ function MembershipDialog({
     try {
       const addedRefs: ItemReference[] = [];
       while (batch.remaining.length) {
-        const outcome = await batch.step(() => !alive.current || cancel.current);
+        const outcome = await batch.step(
+          () => !alive.current || cancel.current,
+        );
         if (outcome?.changed) addedRefs.push(outcome.item.ref);
-        setResult(`${batch.done} of ${refs.length} additions confirmed.`);
+        setResult(
+          refs.length === 1
+            ? `Added to ${batch.pile.name}.`
+            : `Added ${batch.done} of ${refs.length} to ${batch.pile.name}.`,
+        );
       }
       pending.current = null;
       setBatchPile(null);
-      if (addedRefs.length) added({ kind: 'add', pile: batch.pile, refs: addedRefs });
+      if (addedRefs.length)
+        added({ kind: 'add', pile: batch.pile, refs: addedRefs });
       refresh();
       await read();
     } catch (e) {
       setResult(
-        `${batch.done} additions confirmed; ${batch.remaining.length} not confirmed.`,
+        `${batch.done} added; ${batch.remaining.length} not added yet.`,
       );
       setError(errorMessage(e));
       if (isConflict(e)) {
         setReconfirm(true);
         await read().catch(() => {});
         setError(
-          `${errorMessage(e)} Review refreshed memberships and choose Add again to reconfirm remaining items.`,
+          `${errorMessage(e)} Piles were refreshed. Choose the pile again to add the rest.`,
         );
       }
     } finally {
@@ -805,8 +1098,12 @@ function MembershipDialog({
             )
           : null
       }
-      title="Pile memberships"
-      description="Checked means effective membership. Check an empty or mixed row to add all. Add also establishes manual membership. Use individual Remove controls to review removals."
+      title="Add to pile"
+      description={
+        refs.length === 1
+          ? 'Choose a pile for this item. Removing asks first, so nothing is lost by accident.'
+          : `Choose a pile for these ${refs.length} items.`
+      }
       onClose={() => {
         if (!busy) onClose();
       }}
@@ -830,13 +1127,16 @@ function MembershipDialog({
             : 'Retry remaining additions'}
         </Button>
       )}
-      {!piles.length && <p>No piles yet.</p>}
+      {!piles.length && !error && <p>No piles yet. Start one below.</p>}
       {piles.map((p) => {
         const count = items.filter((i) =>
           i.piles.some((x) => x.id === p.id),
         ).length;
         return (
-          <div className="p3-membership-row" key={p.id}>
+          <div
+            className={`p3-membership-row dk-member p3-${p.color}`}
+            key={p.id}
+          >
             <label>
               <input
                 type="checkbox"
@@ -851,7 +1151,7 @@ function MembershipDialog({
                   else if (refs.length === 1) void previewRemove(p, items[0]);
                   else
                     setResult(
-                      'Use an individual Remove control to review its cleanup impact before removing.',
+                      'Use Remove next to an item to review what changes before removing it.',
                     );
                 }}
                 ref={(node) => {
@@ -859,33 +1159,47 @@ function MembershipDialog({
                     node.indeterminate = count > 0 && count < refs.length;
                 }}
               />
-              {p.name} ({count}/{refs.length})
+              {p.name}
+              {refs.length > 1 && (
+                <span className="subtle">
+                  {' '}
+                  ({count} of {refs.length})
+                </span>
+              )}
             </label>
 
-            <Button
-              variant="outline"
-              disabled={busy || !!batchPile}
-              onClick={() => void add(p)}
-            >
-              Add {refs.length > 1 ? 'all' : 'manually'}
-            </Button>
-            {items
-              .filter((i) => i.piles.some((x) => x.id === p.id))
-              .map((i) => (
-                <Button
-                  key={keyOf(i.ref)}
-                  variant="ghost"
-                  disabled={busy || !!batchPile}
-                  onClick={() => void previewRemove(p, i)}
-                >
-                  Remove {i.name || 'item'}…
-                </Button>
-              ))}
+            {refs.length > 1 && count < refs.length && (
+              <Button
+                variant="outline"
+                disabled={busy || !!batchPile}
+                onClick={() => void add(p)}
+              >
+                {count ? 'Add the rest' : 'Add all'}
+              </Button>
+            )}
+            {refs.length > 1 &&
+              items
+                .filter((i) => i.piles.some((x) => x.id === p.id))
+                .map((i) => (
+                  <Button
+                    key={keyOf(i.ref)}
+                    variant="ghost"
+                    disabled={busy || !!batchPile}
+                    onClick={() => void previewRemove(p, i)}
+                  >
+                    Remove {i.name || 'item'}…
+                  </Button>
+                ))}
           </div>
         );
       })}
-      <Button disabled={busy || !!batchPile} onClick={() => setNewPile(true)}>
-        New pile from selection
+      <Button
+        variant="outline"
+        disabled={busy || !!batchPile}
+        onClick={() => setNewPile(true)}
+      >
+        <Plus aria-hidden="true" /> New pile with{' '}
+        {refs.length === 1 ? 'this item' : 'these items'}
       </Button>
       {newPile && (
         <PileForm
@@ -976,27 +1290,24 @@ function RemoveDialog({
           : null
       }
       title={`Remove from ${pile.name}?`}
-      description="This removes a reference. The source and other pile memberships remain."
+      description="The item stays on Desk and in any other piles."
       onClose={() => {
         if (!busy) onClose();
       }}
     >
       {impact.clearsCollection && (
-        <p>This also clears this text’s legacy Collection.</p>
+        <p>This also clears its older collection label.</p>
       )}
       {impact.after.cleanup.eligible ? (
         <p>
-          This removes its last cleanup protection. It is scheduled to clear{' '}
-          {new Date(impact.after.cleanup.clearsAt!).toLocaleString()}. Remove
-          and pin keeps it.
+          Nothing else keeps it, so daily cleanup would clear it{' '}
+          {when(impact.after.cleanup.clearsAt!)}. Remove and pin keeps it.
         </p>
       ) : (
         <p>
-          After removal:{' '}
           {impact.after.cleanup.reason
-            ? `kept by ${impact.after.cleanup.reason.replaceAll('_', ' ')}`
-            : 'daily cleanup is off'}
-          .
+            ? keptBecause(impact.after.cleanup.reason)
+            : 'Daily cleanup is off, so it stays until you delete it.'}
         </p>
       )}
       <ErrorText error={error} />
@@ -1021,7 +1332,7 @@ function RemoveDialog({
               disabled={busy}
               onClick={() => void remove(false)}
             >
-              Remove and allow cleanup
+              Remove; let cleanup clear it
             </Button>
           )}
         </div>
@@ -1086,7 +1397,7 @@ function DeletePileDialog({
   return (
     <Modal
       title={`Delete pile “${pile.name}”?`}
-      description="Sources remain in your account. Pile deletion cannot be undone."
+      description="Items stay on Desk. Deleting a pile can’t be undone."
       onClose={() => {
         if (!busy) onClose();
       }}
@@ -1094,14 +1405,15 @@ function DeletePileDialog({
       {impact ? (
         <>
           <p>
-            {impact.exposed.length} currently exposed items. The default pins
-            only those items. With cleanup off, no new pins are added.
+            {impact.exposed.length
+              ? `${impact.exposed.length} item${impact.exposed.length === 1 ? ' is' : 's are'} only kept by this pile. They will be pinned so daily cleanup leaves them alone.`
+              : 'Every item stays on Desk.'}
           </p>
           {impact.mappedCollection && (
             <p>
-              This is a mapped pile. Deletion permanently disables automatic
-              linking for its exact collection key. Retry or a new pile with the
-              same name cannot restore it.
+              This pile came from an older collection. Deleting it stops that
+              collection from being linked again, even to a new pile with the
+              same name.
             </p>
           )}
           <label>
@@ -1114,7 +1426,7 @@ function DeletePileDialog({
                 setAck(false);
               }}
             />{' '}
-            Allow cleanup instead of pinning exposed items
+            Don’t pin them; let daily cleanup clear them
           </label>
           {expose && (
             <label>
@@ -1124,7 +1436,7 @@ function DeletePileDialog({
                 checked={ack}
                 onChange={(e) => setAck(e.target.checked)}
               />{' '}
-              I understand exposed items can be cleared by daily cleanup.
+              I understand these items can be cleared by daily cleanup.
             </label>
           )}
         </>
@@ -1142,8 +1454,10 @@ function DeletePileDialog({
           {sent
             ? 'Retry same deletion'
             : expose
-              ? 'Delete pile and allow cleanup'
-              : 'Delete pile, pin exposed items'}
+              ? 'Delete pile'
+              : impact?.exposed.length
+                ? 'Delete pile and pin items'
+                : 'Delete pile'}
         </Button>
       )}
     </Modal>
@@ -1205,7 +1519,12 @@ function InlinePileRename({
       <Button type="submit" disabled={busy || !name.trim()}>
         {busy ? 'Saving…' : 'Save name'}
       </Button>
-      <Button type="button" variant="outline" disabled={busy} onClick={onCancel}>
+      <Button
+        type="button"
+        variant="outline"
+        disabled={busy}
+        onClick={onCancel}
+      >
         Keep {pile.name}
       </Button>
       <ErrorText error={error} />
@@ -1213,22 +1532,1296 @@ function InlinePileRename({
   );
 }
 
-function PileCover({
-  pile,
-  onOpen,
-  dropping,
-  onDragOver,
-  onDrop,
-}: {
+/* ----- Cards ------------------------------------------------------------- */
+
+type Filter =
+  | 'all'
+  | 'pinned'
+  | 'clipboard'
+  | 'text'
+  | 'image'
+  | 'file'
+  | 'link'
+  | 'documents';
+const moreFilters: { value: Filter; label: string }[] = [
+  { value: 'text', label: 'Notes' },
+  { value: 'image', label: 'Images' },
+  { value: 'file', label: 'Files' },
+  { value: 'link', label: 'Links' },
+  { value: 'documents', label: 'Files & links' },
+];
+const filterLabel = (filter: Filter) =>
+  filter === 'pinned'
+    ? 'Pinned'
+    : filter === 'clipboard'
+      ? 'Clipboard'
+      : (moreFilters.find((f) => f.value === filter)?.label ?? 'All');
+function itemQuery(filter: Filter, q: string) {
+  const params = new URLSearchParams();
+  if (q.trim()) params.set('q', q.trim().slice(0, 200));
+  if (filter === 'pinned') params.set('pinned', 'true');
+  else if (filter === 'clipboard' || filter === 'documents')
+    params.set('source', filter);
+  else if (filter !== 'all') params.set('type', filter);
+  return params.toString();
+}
+/** Load whole pages until at least `count` items, restarting on a stale cursor. */
+async function loadItems(params: string, count: number, signal: AbortSignal) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const items: SharedItem[] = [];
+      const seen = new Set<string>();
+      let cursor: string | null = null;
+      do {
+        const data: ItemsPage = await api<ItemsPage>(
+          `v1/items?limit=40${params ? '&' + params : ''}${cursor ? '&cursor=' + encodeURIComponent(cursor) : ''}`,
+          { signal },
+        );
+        for (const item of data.items)
+          if (!seen.has(keyOf(item.ref))) {
+            seen.add(keyOf(item.ref));
+            items.push(item);
+          }
+        cursor = data.nextCursor;
+      } while (cursor && items.length < count);
+      return { items, cursor };
+    } catch (e) {
+      if (attempt < 2 && e instanceof APIError && e.code === 'cursor_stale')
+        continue;
+      throw e;
+    }
+  }
+}
+function ago(time: number) {
+  const minutes = Math.round((Date.now() - time) / 60000);
+  if (minutes < 1) return 'Just now';
+  if (minutes < 60) return `${minutes} min ago`;
+  if (minutes < 24 * 60) return `${Math.round(minutes / 60)} hr ago`;
+  return new Date(time).toLocaleDateString(undefined, {
+    month: 'short',
+    day: 'numeric',
+  });
+}
+function kindOf(item: SharedItem) {
+  if (item.ref.kind === 'text') return { label: 'Note', Icon: StickyNote };
+  if (item.ref.kind === 'image') return { label: 'Image', Icon: ImageIcon };
+  if (item.contentKind === 'link') {
+    const provider = contentProvider(item.preview.url);
+    return { label: provider === 'Link' ? 'Link' : provider, Icon: Link2 };
+  }
+  switch (item.capabilities.preview) {
+    case 'pdf':
+      return { label: 'PDF', Icon: FileText };
+    case 'image':
+      return { label: 'Image file', Icon: ImageIcon };
+    case 'audio':
+      return { label: 'Audio', Icon: Music };
+    case 'video':
+      return { label: 'Video', Icon: Film };
+    default:
+      return { label: 'File', Icon: FileIcon };
+  }
+}
+const fileURL = (item: SharedItem) => '/api/' + sourcePath(item.ref) + '/file';
+const normal = (value: string) =>
+  value.replace(/\s+/g, ' ').trim().replace(/…$/, '').toLocaleLowerCase();
+/** A note's title is usually its first words; don't print them twice. */
+function noteTitle(item: SharedItem) {
+  const title = normal(item.name),
+    body = normal(item.preview.excerpt);
+  return !title || body.startsWith(title) ? '' : item.name;
+}
+function linkTail(url: string) {
+  try {
+    const parsed = new URL(url);
+    const rest = parsed.pathname + parsed.search;
+    return rest === '/' ? '' : decodeURI(rest);
+  } catch {
+    return '';
+  }
+}
+function Thumb({ item }: { item: SharedItem }) {
+  const { Icon } = kindOf(item);
+  const picture =
+    item.ref.kind === 'image' ||
+    (item.ref.kind === 'document' && item.capabilities.preview === 'image');
+  if (picture)
+    return (
+      <span className="dk-thumb is-picture">
+        <Image
+          unoptimized
+          width={240}
+          height={180}
+          loading="lazy"
+          src={fileURL(item)}
+          alt=""
+        />
+      </span>
+    );
+  if (item.ref.kind === 'text') return null;
+  return (
+    <span className="dk-thumb" aria-hidden="true">
+      <Icon />
+    </span>
+  );
+}
+async function copyItem(item: SharedItem, desk: DeskContext) {
+  if (item.ref.kind === 'image') {
+    try {
+      await writeClipboard(
+        'image/png',
+        fetch(fileURL(item)).then(async (r) => {
+          if (!r.ok) throw new Error('Image unavailable');
+          return {
+            mime: 'image/png' as const,
+            bytes: new Uint8Array(await r.arrayBuffer()),
+          };
+        }),
+      );
+      toast.add({ title: 'Image copied', type: 'success' });
+    } catch (e) {
+      toast.add({ title: errorMessage(e), type: 'error' });
+    }
+    return;
+  }
+  if (item.contentKind === 'link') return desk.copyText(item.preview.url);
+  // Short text is already here; copying it now keeps the click's permission.
+  if (item.preview.contentLength <= item.preview.excerpt.length)
+    return desk.copyText(item.preview.excerpt);
+  try {
+    const full = await api<Clip>(sourcePath(item.ref));
+    await desk.copyText(full.content);
+  } catch (e) {
+    toast.add({ title: errorMessage(e), type: 'error' });
+  }
+}
+async function togglePin(item: SharedItem, desk: DeskContext) {
+  try {
+    await api(sourcePath(item.ref), {
+      method: 'PATCH',
+      body: JSON.stringify({
+        action: 'pin',
+        pinned: !item.pinned,
+        revision: item.revision,
+      }),
+    });
+    toast.add({
+      title: item.pinned ? 'Unpinned' : 'Pinned',
+      description:
+        !item.pinned && item.cleanup.eligible
+          ? 'Daily cleanup will leave it alone.'
+          : undefined,
+      type: 'success',
+    });
+    desk.refresh();
+  } catch (e) {
+    toast.add({
+      title: isConflict(e)
+        ? 'It changed on another device. Try again.'
+        : errorMessage(e),
+      type: 'error',
+    });
+    desk.refresh();
+  }
+}
+type PileTools = {
   pile: Pile;
+  index: number;
+  count: number;
+  busy: boolean;
+  move: (before: ItemReference | null) => void;
+  up: ItemReference | null;
+  down: ItemReference | null;
+  top: ItemReference | null;
+  remove: () => void;
+};
+function ItemMenu({
+  item,
+  tools,
+  onOpen,
+}: {
+  item: SharedItem;
+  tools?: PileTools;
   onOpen: () => void;
-  dropping?: boolean;
-  onDragOver?: (event: DragEvent<HTMLElement>) => void;
-  onDrop?: (event: DragEvent<HTMLElement>) => void;
 }) {
+  const desk = useDesk();
+  const name = item.name || kindOf(item).label;
+  return (
+    <Menu>
+      <MenuTrigger
+        className="dk-icon-button"
+        aria-label={`More options for ${name}`}
+      >
+        <MoreHorizontal aria-hidden="true" />
+      </MenuTrigger>
+      <MenuContent>
+        <MenuItem onClick={onOpen}>
+          {item.contentKind === 'link' ? (
+            <ExternalLink aria-hidden="true" />
+          ) : (
+            <FileText aria-hidden="true" />
+          )}
+          {item.contentKind === 'link'
+            ? 'Open link'
+            : item.ref.kind === 'text'
+              ? 'Open'
+              : 'Preview'}
+        </MenuItem>
+        <MenuItem onClick={() => void togglePin(item, desk)}>
+          {item.pinned ? (
+            <PinOff aria-hidden="true" />
+          ) : (
+            <Pin aria-hidden="true" />
+          )}
+          {item.pinned ? 'Unpin' : 'Pin'}
+        </MenuItem>
+        <MenuItem onClick={() => desk.membership([item.ref])}>
+          <FolderPlus aria-hidden="true" /> Add to pile…
+        </MenuItem>
+        {item.capabilities.download && item.ref.kind !== 'text' && (
+          <MenuLinkItem
+            href={fileURL(item) + '?download'}
+            download={item.preview.filename || item.name}
+          >
+            <Download aria-hidden="true" /> Download
+          </MenuLinkItem>
+        )}
+        {item.contentKind === 'link' && (
+          <MenuItem onClick={() => desk.details(item)}>
+            <Pencil aria-hidden="true" /> Edit link
+          </MenuItem>
+        )}
+        {tools && (
+          <>
+            <MenuSeparator />
+            <MenuGroup>
+              <MenuLabel>In {tools.pile.name}</MenuLabel>
+              <MenuItem
+                disabled={tools.busy || tools.index === 0}
+                onClick={() => tools.move(tools.up)}
+              >
+                <ChevronUp aria-hidden="true" /> Move up
+              </MenuItem>
+              <MenuItem
+                disabled={tools.busy || tools.index === tools.count - 1}
+                onClick={() => tools.move(tools.down)}
+              >
+                <ChevronDown aria-hidden="true" /> Move down
+              </MenuItem>
+              <MenuItem
+                disabled={tools.busy || tools.index === 0}
+                onClick={() => tools.move(tools.top)}
+              >
+                <ArrowUpToLine aria-hidden="true" /> Move to top
+              </MenuItem>
+              <MenuItem disabled={tools.busy} onClick={tools.remove}>
+                <X aria-hidden="true" /> Remove from pile…
+              </MenuItem>
+            </MenuGroup>
+          </>
+        )}
+        <MenuSeparator />
+        <MenuItem destructive onClick={() => desk.remove(item)}>
+          <Trash2 aria-hidden="true" /> Delete…
+        </MenuItem>
+      </MenuContent>
+    </Menu>
+  );
+}
+type CardGesture = {
+  draggable: boolean;
+  dropping: boolean;
+  onDragStart: (event: DragEvent<HTMLElement>) => void;
+  onDragOver: (event: DragEvent<HTMLElement>) => void;
+  onDragLeave: () => void;
+  onDrop: (event: DragEvent<HTMLElement>) => void;
+  onDragEnd: () => void;
+  onPointerDown: (event: PointerEvent<HTMLElement>) => void;
+  onPointerMove: (event: PointerEvent<HTMLElement>) => void;
+  onPointerUp: (event: PointerEvent<HTMLElement>) => void;
+  onPointerCancel: () => void;
+};
+function ItemCard({
+  item,
+  onOpen,
+  selecting,
+  selected,
+  onToggle,
+  tools,
+  gesture,
+}: {
+  item: SharedItem;
+  onOpen: () => void;
+  selecting: boolean;
+  selected: boolean;
+  onToggle: (range: boolean) => void;
+  tools?: PileTools;
+  gesture: CardGesture;
+}) {
+  const desk = useDesk();
+  const kind = kindOf(item);
+  const fresh = desk.justSaved.has(keyOf(item.ref));
+  const link = item.contentKind === 'link';
+  const title = item.ref.kind === 'text' ? noteTitle(item) : item.name;
+  const label = item.name || kind.label;
+  // Inside a pile, its own name on every card is noise.
+  const otherPiles = item.piles.filter((p) => p.id !== tools?.pile.id);
+  const body = (
+    <>
+      <Thumb item={item} />
+      <span className="dk-card-text">
+        <span className="dk-card-meta">
+          <kind.Icon aria-hidden="true" />
+          <span>{kind.label}</span>
+          {item.pinned && (
+            <Pin className="dk-pin" aria-label="Pinned" fill="currentColor" />
+          )}
+          <span aria-hidden="true">·</span>
+          <time dateTime={new Date(item.sortTime).toISOString()}>
+            {ago(item.sortTime)}
+          </time>
+        </span>
+        {title && <span className="dk-card-title">{title}</span>}
+        {item.ref.kind === 'text' && (
+          <span className="dk-card-excerpt">
+            {item.preview.excerpt || 'Empty note'}
+          </span>
+        )}
+        {link && (
+          <span className="dk-card-url">
+            <span>{item.preview.host}</span>
+            {linkTail(item.preview.url)}
+          </span>
+        )}
+      </span>
+    </>
+  );
+  return (
+    // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- Pointer and drag handlers add optional gestures; every action has a button.
+    <article
+      data-pile-drop-item={keyOf(item.ref)}
+      className={`dk-card dk-kind-${item.ref.kind === 'document' ? (link ? 'link' : 'file') : item.ref.kind}${item.pinned ? ' is-pinned' : ''}${fresh ? ' is-fresh' : ''}${selected ? ' is-selected' : ''}${gesture.dropping ? ' is-drop-target' : ''}`}
+      draggable={gesture.draggable}
+      onDragStart={gesture.onDragStart}
+      onDragOver={gesture.onDragOver}
+      onDragLeave={gesture.onDragLeave}
+      onDrop={gesture.onDrop}
+      onDragEnd={gesture.onDragEnd}
+      onPointerDown={gesture.onPointerDown}
+      onPointerMove={gesture.onPointerMove}
+      onPointerUp={gesture.onPointerUp}
+      onPointerCancel={gesture.onPointerCancel}
+    >
+      {selecting ? (
+        <button
+          type="button"
+          className="dk-card-open"
+          aria-pressed={selected}
+          aria-label={`Select ${label}`}
+          onClick={(e) => onToggle(e.shiftKey)}
+        >
+          <span className="dk-select-mark" aria-hidden="true">
+            {selected && <Check />}
+          </span>
+          {body}
+        </button>
+      ) : link ? (
+        <a
+          className="dk-card-open"
+          href={item.preview.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={`${label}, opens ${item.preview.host} in a new tab`}
+        >
+          {body}
+        </a>
+      ) : (
+        <button
+          type="button"
+          className="dk-card-open"
+          aria-label={`Open ${label}`}
+          onClick={onOpen}
+        >
+          {body}
+        </button>
+      )}
+      <div className="dk-card-foot">
+        <span className="dk-card-status">
+          <Retention item={item} />
+          {otherPiles.slice(0, 2).map((p) => (
+            <span key={p.id} className={`dk-pile-chip p3-${p.color}`}>
+              {p.name}
+            </span>
+          ))}
+          {otherPiles.length > 2 && (
+            <span className="dk-pile-chip p3-paper">
+              +{otherPiles.length - 2}
+            </span>
+          )}
+        </span>
+        {!selecting && (
+          <span className="dk-card-actions">
+            {item.capabilities.copy || link ? (
+              <button
+                type="button"
+                className="dk-quick"
+                aria-label={`Copy ${link ? 'link' : item.ref.kind === 'image' ? 'image' : 'text'}: ${label}`}
+                onClick={() => void copyItem(item, desk)}
+              >
+                <Copy aria-hidden="true" /> Copy
+              </button>
+            ) : item.capabilities.download ? (
+              <a
+                className="dk-quick"
+                href={fileURL(item) + '?download'}
+                download={item.preview.filename || item.name}
+                aria-label={`Download ${label}`}
+              >
+                <Download aria-hidden="true" /> Download
+              </a>
+            ) : null}
+            <ItemMenu
+              item={item}
+              tools={tools}
+              onOpen={() =>
+                link
+                  ? window.open(
+                      item.preview.url,
+                      '_blank',
+                      'noopener,noreferrer',
+                    )
+                  : onOpen()
+              }
+            />
+          </span>
+        )}
+      </div>
+    </article>
+  );
+}
+function SkeletonCards() {
+  return (
+    <div className="dk-grid" aria-hidden="true">
+      {[0, 1, 2, 3].map((n) => (
+        <div className="dk-card dk-skeleton" key={n}>
+          <span />
+          <span />
+          <span />
+        </div>
+      ))}
+    </div>
+  );
+}
+function Empty({
+  title,
+  children,
+  action,
+}: {
+  title: string;
+  children?: ReactNode;
+  action?: ReactNode;
+}) {
+  return (
+    <div className="dk-empty">
+      <span className="dk-empty-art" aria-hidden="true">
+        <i />
+        <i />
+        <i />
+      </span>
+      <h2>{title}</h2>
+      {children && <p>{children}</p>}
+      {action}
+    </div>
+  );
+}
+
+/* ----- Gestures: drag onto a pile, or onto an item to start a pile --------- */
+
+function usePileGestures({
+  items,
+  piles,
+  setPiles,
+  selecting,
+  startSelecting,
+}: {
+  items: SharedItem[];
+  piles: Pile[];
+  setPiles: (update: (old: Pile[]) => Pile[]) => void;
+  selecting: boolean;
+  startSelecting: (item: SharedItem) => void;
+}) {
+  const desk = useDesk();
+  const [dragged, setDragged] = useState<SharedItem | null>(null),
+    [dropTarget, setDropTarget] = useState<string | null>(null),
+    [renamePile, setRenamePile] = useState<Pile | null>(null),
+    [busy, setBusy] = useState(false);
+  const touch = useRef<{
+    item: SharedItem;
+    x: number;
+    y: number;
+    timer: ReturnType<typeof setTimeout> | null;
+    dragging: boolean;
+  } | null>(null);
+  function clear() {
+    if (touch.current?.timer) clearTimeout(touch.current.timer);
+    touch.current = null;
+    setDragged(null);
+    setDropTarget(null);
+  }
+  function targetAt(element: Element | null): PileDropTarget | null {
+    const target = element?.closest<HTMLElement>(
+      '[data-pile-drop-item],[data-pile-drop-pile]',
+    );
+    if (!target) return null;
+    const pileId = target.dataset.pileDropPile;
+    if (pileId) return { type: 'pile', pileId };
+    const key = target.dataset.pileDropItem;
+    const item = items.find((candidate) => keyOf(candidate.ref) === key);
+    return item ? { type: 'item', ref: item.ref } : null;
+  }
+  async function commit(plan: PileDropPlan) {
+    setBusy(true);
+    try {
+      if (plan.action === 'create') {
+        const created = await new Intent('v1/piles', 'POST', {
+          name: plan.name,
+          members: plan.members,
+        }).send<{ pile: Pile }>();
+        setPiles((old) => [created.pile, ...old]);
+        desk.added({ kind: 'create', pile: created.pile, refs: plan.members });
+        setRenamePile(created.pile);
+        desk.refresh();
+      } else {
+        const target =
+          piles.find((candidate) => candidate.id === plan.pileId) ??
+          (await api<{ pile: Pile }>(`v1/piles/${plan.pileId}`)).pile;
+        const batch = new MembershipBatch(target, plan.members);
+        batch.confirm();
+        const addedRefs: ItemReference[] = [];
+        while (batch.remaining.length) {
+          const outcome = await batch.step();
+          if (outcome?.changed) addedRefs.push(outcome.item.ref);
+        }
+        if (addedRefs.length)
+          desk.added({ kind: 'add', pile: target, refs: addedRefs });
+        else toast.add({ title: `Already in ${target.name}`, type: 'success' });
+        desk.refresh();
+      }
+    } catch (e) {
+      toast.add({ title: errorMessage(e), type: 'error' });
+    } finally {
+      setBusy(false);
+    }
+  }
+  function drop(item: SharedItem, target: PileDropTarget | null) {
+    if (!target) return;
+    const plan = planPileDrop(
+      item.ref,
+      target,
+      piles.map((candidate) => candidate.name),
+    );
+    if (plan) void commit(plan);
+  }
+  function card(item: SharedItem): CardGesture {
+    const key = keyOf(item.ref);
+    return {
+      draggable: !selecting && !busy,
+      dropping: dropTarget === key,
+      onDragStart: (event) => {
+        if (selecting) return event.preventDefault();
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', key);
+        setDragged(item);
+      },
+      onDragOver: (event) => {
+        if (!dragged || keyOf(dragged.ref) === key) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        setDropTarget(key);
+      },
+      onDragLeave: () =>
+        setDropTarget((current) => (current === key ? null : current)),
+      onDrop: (event) => {
+        event.preventDefault();
+        if (dragged) drop(dragged, { type: 'item', ref: item.ref });
+        clear();
+      },
+      onDragEnd: clear,
+      onPointerDown: (event) => {
+        if (
+          event.pointerType !== 'touch' ||
+          selecting ||
+          (event.target instanceof Element &&
+            event.target.closest('.dk-card-foot,input,textarea,select'))
+        )
+          return;
+        const state = {
+          item,
+          x: event.clientX,
+          y: event.clientY,
+          timer: null as ReturnType<typeof setTimeout> | null,
+          dragging: false,
+        };
+        // Long-press starts selecting; it never opens the card.
+        state.timer = setTimeout(() => {
+          startSelecting(item);
+          touch.current = null;
+        }, 500);
+        touch.current = state;
+      },
+      onPointerMove: (event) => {
+        const state = touch.current;
+        if (!state || event.pointerType !== 'touch') return;
+        if (
+          !state.dragging &&
+          Math.hypot(event.clientX - state.x, event.clientY - state.y) > 12
+        ) {
+          if (state.timer) clearTimeout(state.timer);
+          state.dragging = true;
+          setDragged(state.item);
+        }
+        if (state.dragging) {
+          const target = targetAt(
+            document.elementFromPoint(event.clientX, event.clientY),
+          );
+          setDropTarget(
+            target?.type === 'pile'
+              ? `pile:${target.pileId}`
+              : target
+                ? keyOf(target.ref)
+                : null,
+          );
+        }
+      },
+      onPointerUp: (event) => {
+        const state = touch.current;
+        if (state?.dragging)
+          drop(
+            state.item,
+            targetAt(document.elementFromPoint(event.clientX, event.clientY)),
+          );
+        clear();
+      },
+      onPointerCancel: clear,
+    };
+  }
+  const shelf =
+    dragged && piles.length > 0 ? (
+      <aside className="p3-drop-shelf" aria-label="Drop into a pile">
+        <strong>Drop into a pile</strong>
+        <div>
+          {piles.map((candidate) => (
+            <button
+              key={candidate.id}
+              type="button"
+              data-pile-drop-pile={candidate.id}
+              className={
+                dropTarget === `pile:${candidate.id}` ? 'is-drop-target' : ''
+              }
+              onDragOver={(event) => {
+                event.preventDefault();
+                event.dataTransfer.dropEffect = 'move';
+                setDropTarget(`pile:${candidate.id}`);
+              }}
+              onDrop={(event) => {
+                event.preventDefault();
+                drop(dragged, { type: 'pile', pileId: candidate.id });
+                clear();
+              }}
+            >
+              {candidate.name}
+            </button>
+          ))}
+        </div>
+      </aside>
+    ) : null;
+  const rename = renamePile ? (
+    <InlinePileRename
+      pile={renamePile}
+      onDone={(updated) => {
+        setPiles((current) =>
+          current.map((row) => (row.id === updated.id ? updated : row)),
+        );
+        setRenamePile(null);
+        desk.refresh();
+      }}
+      onCancel={() => setRenamePile(null)}
+    />
+  ) : null;
+  return { card, shelf, rename, busy };
+}
+
+/* ----- Selection --------------------------------------------------------- */
+
+function useSelection(visible: SharedItem[]) {
+  const [selecting, setSelecting] = useState(false),
+    [selected, setSelected] = useState<string[]>([]);
+  const anchor = useRef<string | null>(null);
+  const toggle = useCallback(
+    (item: SharedItem, range = false) => {
+      const k = keyOf(item.ref);
+      setSelected((old) =>
+        selectionRange(
+          visible.map((i) => keyOf(i.ref)),
+          old,
+          anchor.current,
+          k,
+          range,
+        ),
+      );
+      anchor.current = k;
+    },
+    [visible],
+  );
+  const stop = useCallback(() => {
+    setSelecting(false);
+    setSelected([]);
+  }, []);
+  useEffect(() => {
+    if (!selecting) return;
+    const escape = (e: KeyboardEvent) => {
+      if (
+        e.key === 'Escape' &&
+        !(e.target instanceof HTMLInputElement) &&
+        !(e.target instanceof HTMLTextAreaElement) &&
+        !document.querySelector('[data-slot=dialog-content]')
+      )
+        stop();
+    };
+    document.addEventListener('keydown', escape);
+    return () => document.removeEventListener('keydown', escape);
+  }, [selecting, stop]);
+  return {
+    selecting,
+    selected,
+    setSelected,
+    toggle,
+    stop,
+    start: (item?: SharedItem) => {
+      setSelecting(true);
+      if (item) toggle(item);
+    },
+  };
+}
+function SelectionBar({
+  chosen,
+  onDone,
+  onSelectAll,
+}: {
+  chosen: SharedItem[];
+  onDone: () => void;
+  onSelectAll: () => void;
+}) {
+  const desk = useDesk();
+  const [busy, setBusy] = useState(false),
+    [error, setError] = useState('');
+  const remaining = useRef<SharedItem[] | null>(null),
+    [partial, setPartial] = useState(false);
+  async function pinAll() {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    remaining.current ??= chosen.filter((i) => !i.pinned);
+    try {
+      while (remaining.current.length) {
+        const item = remaining.current[0];
+        const current = await api<SharedItem>(itemPath(item.ref));
+        if (!current.pinned)
+          await api(sourcePath(item.ref), {
+            method: 'PATCH',
+            body: JSON.stringify({
+              action: 'pin',
+              pinned: true,
+              revision: current.revision,
+            }),
+          });
+        remaining.current.shift();
+      }
+      remaining.current = null;
+      setPartial(false);
+      toast.add({ title: 'Pinned', type: 'success' });
+      desk.refresh();
+      onDone();
+    } catch (e) {
+      setPartial(true);
+      setError(`${errorMessage(e)} Try again to pin the rest.`);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="dk-selection" aria-label="Selection">
+      <output aria-live="polite">
+        {chosen.length ? `${chosen.length} selected` : 'Tap items to select'}
+      </output>
+      <div>
+        <Button
+          disabled={busy || !chosen.length}
+          onClick={() => desk.membership(chosen.map((i) => i.ref))}
+        >
+          <FolderPlus aria-hidden="true" /> Add to pile
+        </Button>
+        <Button
+          variant="outline"
+          disabled={busy || !chosen.length}
+          onClick={() => void pinAll()}
+        >
+          <Pin aria-hidden="true" /> {partial ? 'Pin the rest' : 'Pin'}
+        </Button>
+        <Button variant="ghost" disabled={busy} onClick={onSelectAll}>
+          Select all
+        </Button>
+        <Button variant="ghost" disabled={busy} onClick={onDone}>
+          Done
+        </Button>
+      </div>
+      <ErrorText error={error} />
+    </section>
+  );
+}
+
+/* ----- Desk -------------------------------------------------------------- */
+
+export function DeskSurface({
+  view,
+  account,
+  initialSource = '',
+  onOpenText,
+  onOpenPile,
+}: {
+  view: 'desk' | 'piles';
+  account: string;
+  initialSource?: DeskSource;
+  onOpenText: (clip: Clip) => void;
+  onOpenPile: (pile: Pile) => void;
+}) {
+  return view === 'desk' ? (
+    <DeskView
+      initialSource={initialSource}
+      onOpenText={onOpenText}
+      onOpenPile={onOpenPile}
+    />
+  ) : (
+    <PilesView account={account} onOpenText={onOpenText} />
+  );
+}
+
+function useOpen(onOpenText: (clip: Clip) => void) {
+  const desk = useDesk();
+  return useCallback(
+    async (item: SharedItem) => {
+      try {
+        if (item.ref.kind === 'text')
+          onOpenText(await api<Clip>(sourcePath(item.ref)));
+        else desk.details(item);
+      } catch (e) {
+        toast.add({ title: errorMessage(e), type: 'error' });
+      }
+    },
+    [desk, onOpenText],
+  );
+}
+
+function DeskView({
+  initialSource,
+  onOpenText,
+  onOpenPile,
+}: {
+  initialSource: DeskSource;
+  onOpenText: (clip: Clip) => void;
+  onOpenPile: (pile: Pile) => void;
+}) {
+  const desk = useDesk();
+  const open = useOpen(onOpenText);
+  const [query, setQuery] = useState(''),
+    [filter, setFilter] = useState<Filter>(
+      initialSource === 'clipboard'
+        ? 'clipboard'
+        : initialSource === 'documents'
+          ? 'documents'
+          : 'all',
+    ),
+    [items, setItems] = useState<SharedItem[]>([]),
+    [cursor, setCursor] = useState<string | null>(null),
+    [piles, setPiles] = useState<Pile[]>([]),
+    [loading, setLoading] = useState(true),
+    [more, setMore] = useState(false),
+    [error, setError] = useState(''),
+    [storage, setStorage] = useState<{ used: number; limit: number } | null>(
+      null,
+    );
+  const params = itemQuery(filter, query);
+  // Something new was caught: show everything so it is in view.
+  const [seenCaptures, setSeenCaptures] = useState(desk.captures);
+  if (seenCaptures !== desk.captures) {
+    setSeenCaptures(desk.captures);
+    setQuery('');
+    setFilter('all');
+  }
+  useEffect(() => {
+    // Keep the active filter visible when the chip row scrolls sideways.
+    document
+      .querySelector('.dk-chips [aria-pressed="true"]')
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [filter]);
+  const shown = useRef(0),
+    known = useRef<Set<string> | null>(null),
+    generation = useRef(0),
+    lastParams = useRef('');
+  const selection = useSelection(items);
+  const gestures = usePileGestures({
+    items,
+    piles,
+    setPiles,
+    selecting: selection.selecting,
+    startSelecting: selection.start,
+  });
+  const apply = useCallback(
+    (
+      result: { items: SharedItem[]; cursor: string | null },
+      background: boolean,
+    ) => {
+      const seen = known.current;
+      if (background && seen)
+        for (const item of result.items)
+          if (!seen.has(keyOf(item.ref))) desk.saved(item.ref);
+      known.current = new Set([
+        ...(background ? (seen ?? []) : []),
+        ...result.items.map((i) => keyOf(i.ref)),
+      ]);
+      shown.current = result.items.length;
+      setItems(result.items);
+      setCursor(result.cursor);
+    },
+    [desk],
+  );
+  useEffect(() => {
+    const c = new AbortController(),
+      g = ++generation.current;
+    const changed = lastParams.current !== params;
+    lastParams.current = params;
+    const timer = setTimeout(
+      () => {
+        setLoading(true);
+        setError('');
+        void loadItems(
+          params,
+          changed ? 40 : Math.max(40, shown.current),
+          c.signal,
+        )
+          .then((result) => {
+            if (g === generation.current) apply(result, false);
+          })
+          .catch((e) => {
+            if (!c.signal.aborted && g === generation.current)
+              setError(errorMessage(e));
+          })
+          .finally(() => {
+            if (!c.signal.aborted && g === generation.current)
+              setLoading(false);
+          });
+      },
+      changed && query ? 250 : 0,
+    );
+    return () => {
+      clearTimeout(timer);
+      c.abort();
+    };
+  }, [params, query, desk.epoch, apply]);
+  useEffect(() => {
+    const c = new AbortController();
+    api<PilePage>('v1/piles?limit=100', { signal: c.signal })
+      .then((p) => setPiles(p.piles))
+      .catch(() => {});
+    return () => c.abort();
+  }, [desk.epoch]);
+  useEffect(() => {
+    const c = new AbortController();
+    api<{ usedBytes: number; accountLimit: number }>('v1/documents?limit=1', {
+      signal: c.signal,
+    })
+      .then((d) => setStorage({ used: d.usedBytes, limit: d.accountLimit }))
+      .catch(() => {});
+    return () => c.abort();
+  }, []);
+  // Changes from other devices appear without a manual refresh.
+  useEffect(() => {
+    if (selection.selecting || loading) return;
+    const stop = watchVisibleList(
+      async (signal) => {
+        const result = await loadItems(
+          params,
+          Math.max(40, shown.current),
+          signal,
+        );
+        if (!signal.aborted) apply(result, true);
+      },
+      {},
+      workspaceRevision,
+    );
+    return stop;
+  }, [params, selection.selecting, loading, apply]);
+  async function loadMore() {
+    if (more || !cursor) return;
+    const g = generation.current;
+    setMore(true);
+    try {
+      const data = await api<ItemsPage>(
+        `v1/items?limit=40${params ? '&' + params : ''}&cursor=${encodeURIComponent(cursor)}`,
+      );
+      if (g !== generation.current) return;
+      setItems((old) => {
+        const next = [
+          ...old,
+          ...data.items.filter(
+            (i) => !old.some((o) => keyOf(o.ref) === keyOf(i.ref)),
+          ),
+        ];
+        shown.current = next.length;
+        known.current = new Set(next.map((i) => keyOf(i.ref)));
+        return next;
+      });
+      setCursor(data.nextCursor);
+    } catch (e) {
+      if (e instanceof APIError && e.code === 'cursor_stale') {
+        selection.stop();
+        desk.refresh();
+      } else toast.add({ title: errorMessage(e), type: 'error' });
+    } finally {
+      setMore(false);
+    }
+  }
+  const q = query.trim().toLocaleLowerCase();
+  const matchingPiles = q
+    ? piles.filter((p) => p.name.toLocaleLowerCase().includes(q))
+    : [];
+  const chosen = selection.selected.flatMap((k) => {
+    const i = items.find((i) => keyOf(i.ref) === k);
+    return i ? [i] : [];
+  });
+  const inMore = moreFilters.some((f) => f.value === filter);
+  const nearlyFull = storage && storage.used >= storage.limit * 0.9;
+  return (
+    <section className="dk-surface" aria-labelledby="desk-title">
+      <ScreenTitle
+        id="desk-title"
+        title="Desk"
+        subtitle="Everything you’ve caught, newest first."
+        accent="page"
+      />
+      <div className="dk-find">
+        <label className="dk-search" htmlFor="desk-search">
+          <Search aria-hidden="true" />
+          <span className="sr-only">Search Desk and piles</span>
+          <input
+            id="desk-search"
+            type="search"
+            enterKeyHint="search"
+            autoComplete="off"
+            placeholder="Search notes, files, links and piles"
+            maxLength={200}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+          {query && (
+            <button
+              type="button"
+              className="dk-search-clear"
+              aria-label="Clear search"
+              onClick={() => {
+                setQuery('');
+                document.getElementById('desk-search')?.focus();
+              }}
+            >
+              <X aria-hidden="true" />
+            </button>
+          )}
+        </label>
+        <div className="dk-filters">
+          <fieldset className="dk-chips">
+            <legend className="sr-only">Show</legend>
+            {(['all', 'pinned', 'clipboard'] as Filter[]).map((value) => (
+              <button
+                key={value}
+                type="button"
+                className="dk-chip"
+                aria-pressed={filter === value}
+                onClick={() => setFilter(value)}
+              >
+                {value === 'pinned' && <Pin aria-hidden="true" />}
+                {value === 'clipboard' && <ClipboardPaste aria-hidden="true" />}
+                {filterLabel(value)}
+              </button>
+            ))}
+            <Menu>
+              <MenuTrigger
+                className="dk-chip"
+                aria-pressed={inMore}
+                aria-label={
+                  inMore ? `Type: ${filterLabel(filter)}` : 'More filters'
+                }
+              >
+                <SlidersHorizontal aria-hidden="true" />
+                {inMore ? filterLabel(filter) : 'Type'}
+                <ChevronDown aria-hidden="true" />
+              </MenuTrigger>
+              <MenuContent align="start">
+                <MenuRadioGroup
+                  value={filter}
+                  onValueChange={(value) => setFilter(value as Filter)}
+                >
+                  <MenuRadioItem value="all">Everything</MenuRadioItem>
+                  {moreFilters.map((f) => (
+                    <MenuRadioItem key={f.value} value={f.value}>
+                      {f.label}
+                    </MenuRadioItem>
+                  ))}
+                </MenuRadioGroup>
+              </MenuContent>
+            </Menu>
+          </fieldset>
+          <Menu>
+            <MenuTrigger className="dk-icon-button" aria-label="Desk options">
+              <MoreHorizontal aria-hidden="true" />
+            </MenuTrigger>
+            <MenuContent>
+              <MenuItem onClick={() => selection.start()}>
+                <ListChecks aria-hidden="true" /> Select items
+              </MenuItem>
+              <MenuItem onClick={desk.refresh}>
+                <RefreshCw aria-hidden="true" /> Refresh
+              </MenuItem>
+            </MenuContent>
+          </Menu>
+        </div>
+      </div>
+      {nearlyFull && (
+        <output className="dk-notice">
+          File storage is nearly full ({(storage.used / 1e9).toFixed(1)} of{' '}
+          {(storage.limit / 1e9).toFixed(0)} GB). Delete files you no longer
+          need to make room. Details are in Settings.
+        </output>
+      )}
+      {matchingPiles.length > 0 && (
+        <div className="dk-pile-results">
+          <h2>Piles</h2>
+          <ul>
+            {matchingPiles.map((p) => (
+              <li key={p.id}>
+                <button
+                  type="button"
+                  className={`dk-pile-result p3-${p.color}`}
+                  onClick={() => onOpenPile(p)}
+                >
+                  <Layers aria-hidden="true" />
+                  <span>{p.name}</span>
+                  <small>
+                    {p.memberCount ?? 0} item{p.memberCount === 1 ? '' : 's'}
+                  </small>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {selection.selecting && (
+        <SelectionBar
+          chosen={chosen}
+          onDone={selection.stop}
+          onSelectAll={() =>
+            selection.setSelected(items.map((i) => keyOf(i.ref)))
+          }
+        />
+      )}
+      {gestures.rename}
+      {q && !loading && items.length > 0 && (
+        <output className="dk-count">
+          {items.length}
+          {cursor ? '+' : ''} result{items.length === 1 ? '' : 's'} for “
+          {query.trim()}”
+        </output>
+      )}
+      {error ? (
+        <Empty
+          title="Desk didn’t load"
+          action={<Button onClick={desk.refresh}>Try again</Button>}
+        >
+          {error}
+        </Empty>
+      ) : loading && !items.length ? (
+        <SkeletonCards />
+      ) : !items.length ? (
+        q ? (
+          <Empty
+            title={`Nothing matches “${query.trim()}”`}
+            action={
+              <Button variant="outline" onClick={() => setQuery('')}>
+                Clear search
+              </Button>
+            }
+          >
+            {filter !== 'all'
+              ? `Only ${filterLabel(filter)} is showing. Try Everything.`
+              : 'Search looks through notes, file names, links and pile names.'}
+          </Empty>
+        ) : filter !== 'all' ? (
+          <Empty
+            title={`No ${filterLabel(filter).toLocaleLowerCase()} items yet`}
+            action={
+              <Button variant="outline" onClick={() => setFilter('all')}>
+                Show everything
+              </Button>
+            }
+          />
+        ) : (
+          <Empty
+            title="Your desk is clear"
+            action={
+              <Button onClick={() => desk.catchInto()}>
+                <Plus aria-hidden="true" /> Add something
+              </Button>
+            }
+          >
+            Paste, write, add a file or scan paper. You can also paste anywhere
+            on this page.
+          </Empty>
+        )
+      ) : (
+        <ul className="dk-grid" aria-busy={loading}>
+          {items.map((item) => (
+            <li key={keyOf(item.ref)}>
+              <ItemCard
+                item={item}
+                onOpen={() => void open(item)}
+                selecting={selection.selecting}
+                selected={selection.selected.includes(keyOf(item.ref))}
+                onToggle={(range) => selection.toggle(item, range)}
+                gesture={gestures.card(item)}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+      {cursor && !error && (
+        <Button
+          variant="outline"
+          className="dk-more"
+          disabled={more}
+          onClick={() => void loadMore()}
+        >
+          {more ? 'Loading…' : 'Show more'}
+        </Button>
+      )}
+      {gestures.shelf}
+    </section>
+  );
+}
+
+/* ----- Piles ------------------------------------------------------------- */
+
+function PileCover({ pile, onOpen }: { pile: Pile; onOpen: () => void }) {
   const element = useRef<HTMLElement>(null),
-    [previews, setPreviews] = useState<SharedItem[]>([]),
-    [error, setError] = useState(false);
+    [previews, setPreviews] = useState<SharedItem[]>([]);
   useEffect(() => {
     const c = new AbortController();
     const observer = new IntersectionObserver((entries) => {
@@ -1239,11 +2832,8 @@ function PileCover({
       })
         .then((data) => {
           if (data.pile.revision === pile.revision) setPreviews(data.items);
-          else setError(true);
         })
-        .catch(() => {
-          if (!c.signal.aborted) setError(true);
-        });
+        .catch(() => {});
     });
     if (element.current) observer.observe(element.current);
     return () => {
@@ -1251,109 +2841,67 @@ function PileCover({
       c.abort();
     };
   }, [pile.id, pile.revision]);
+  const count = pile.memberCount ?? 0;
   return (
     <article
       ref={element}
-      className={`p3-cover p3-${pile.color} ${dropping ? 'is-drop-target' : ''}`}
+      className={`dk-pile p3-${pile.color}${count ? '' : ' is-empty'}`}
     >
       <button
-        className="p3-cover-open"
-        data-pile-drop-pile={pile.id}
-        onDragOver={onDragOver}
-        onDrop={onDrop}
+        type="button"
+        className="dk-pile-open"
         onClick={onOpen}
+        aria-label={`${pile.name}, ${count} item${count === 1 ? '' : 's'}`}
       >
-        <span className="p3-cover-previews">
-          {previews.map((i) => (
-            <span key={keyOf(i.ref)}>
-              {i.preview.host ?? i.name ?? i.displayKind}
-            </span>
-          ))}
+        <span className="dk-pile-name">{pile.name}</span>
+        <span className="dk-pile-count">
+          {count ? `${count} item${count === 1 ? '' : 's'}` : 'Empty'}
         </span>
-        <h2>{pile.name}</h2>
-        <span>
-          {pile.memberCount} items · Changed{' '}
-          {new Date(pile.updatedAt).toLocaleDateString()}
+        <span className="dk-pile-previews" aria-hidden="true">
+          {previews.map((i) => {
+            const { Icon } = kindOf(i);
+            return (
+              <span key={keyOf(i.ref)}>
+                <Icon />
+                {i.name || i.preview.host || kindOf(i).label}
+              </span>
+            );
+          })}
         </span>
-        {error && <small>Open to refresh previews.</small>}
-        {!pile.memberCount && <small>Empty pile — catch something here.</small>}
       </button>
     </article>
   );
 }
 
-export function DeskSurface({
-  view,
-  onOpenText,
-  onNavigate,
+function PilesView({
   account,
+  onOpenText,
 }: {
-  view: 'desk' | 'piles';
-  onOpenText: (clip: Clip) => void;
-  onNavigate: () => void;
   account: string;
+  onOpenText: (clip: Clip) => void;
 }) {
-  const alive = useRef(true);
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
-  const desk = useDesk(),
-    [items, setItems] = useState<SharedItem[]>([]),
-    [piles, setPiles] = useState<Pile[]>([]),
-    [pile, setPile] = useState<Pile | null>(() =>
-      view === 'piles' &&
-      window.history.state?.account === account &&
-      typeof window.history.state?.pileId === 'string'
-        ? {
-            id: window.history.state.pileId,
-            name: 'Opening pile…',
-            color: 'paper',
-            revision: 0,
-            updatedAt: 0,
-          }
-        : null,
-    ),
-    [cursor, setCursor] = useState<string | null>(null),
-    [loading, setLoading] = useState(false),
+  const desk = useDesk();
+  const stub = (id: string): Pile => ({
+    id,
+    name: 'Opening pile…',
+    color: 'paper',
+    revision: 0,
+    updatedAt: 0,
+  });
+  const [pile, setPile] = useState<Pile | null>(() =>
+    window.history.state?.account === account &&
+    typeof window.history.state?.pileId === 'string'
+      ? stub(window.history.state.pileId)
+      : null,
+  );
+  const [piles, setPiles] = useState<Pile[]>([]),
+    [loading, setLoading] = useState(true),
     [error, setError] = useState(''),
-    [selected, setSelected] = useState<string[]>([]),
-    [selecting, setSelecting] = useState(false),
-    [dragged, setDragged] = useState<SharedItem | null>(null),
-    [dropTarget, setDropTarget] = useState<string | null>(null),
-    [renamePile, setRenamePile] = useState<Pile | null>(null),
-    [formedPile, setFormedPile] = useState(''),
-    [query, setQuery] = useState('');
-  const [form, setForm] = useState<{
-      pile?: Pile;
-      refs?: ItemReference[];
-    } | null>(null),
-    [deleting, setDeleting] = useState(false),
-    [preview, setPreview] = useState<SharedItem | null>(null),
-    [busy, setBusy] = useState(false),
-    [result, setResult] = useState('');
-  const anchor = useRef<string | null>(null),
-    generation = useRef(0),
-    movement = useRef<Intent | null>(null),
-    [moveFailed, setMoveFailed] = useState(false);
-  const pinRemaining = useRef<SharedItem[] | null>(null);
-  const [pinsPending, setPinsPending] = useState(false);
-  const touch = useRef<{
-    item: SharedItem;
-    x: number;
-    y: number;
-    timer: ReturnType<typeof setTimeout> | null;
-    dragging: boolean;
-  } | null>(null);
-  const loadedScope = useRef('');
-  const pileId = pile?.id;
+    [query, setQuery] = useState(''),
+    [creating, setCreating] = useState(false);
   const navigatePile = useCallback(
     (next: Pile | null, history = true) => {
       setPile(next);
-      setSelected([]);
-      setSelecting(false);
       setQuery('');
       if (history)
         window.history.pushState(
@@ -1363,275 +2911,205 @@ export function DeskSurface({
       requestAnimationFrame(() =>
         document.getElementById('desk-main')?.focus(),
       );
+      window.scrollTo({ top: 0, behavior: 'instant' });
     },
     [account],
   );
+  const back = useCallback(() => navigatePile(null), [navigatePile]);
   useEffect(() => {
     const restore = (e: PopStateEvent) => {
       if (e.state?.account === account && e.state.page === 'piles')
         navigatePile(
-          typeof e.state.pileId === 'string'
-            ? {
-                id: e.state.pileId,
-                name: 'Opening pile…',
-                color: 'paper',
-                revision: 0,
-                updatedAt: 0,
-              }
-            : null,
+          typeof e.state.pileId === 'string' ? stub(e.state.pileId) : null,
           false,
         );
     };
     window.addEventListener('popstate', restore);
     return () => window.removeEventListener('popstate', restore);
   }, [account, navigatePile]);
-
   useEffect(() => {
-    const c = new AbortController(),
-      g = ++generation.current;
-    void (async () => {
-      await Promise.resolve();
-      if (c.signal.aborted) return;
-      setLoading(true);
-      setError('');
-      const scope = view + ':' + (pileId ?? '');
-      if (loadedScope.current !== scope) {
-        setItems([]);
-        setCursor(null);
-        loadedScope.current = scope;
-      }
-      const pileList = view === 'desk' ? api<PilePage>('v1/piles?limit=100', { signal: c.signal }) : null;
-      if (view === 'piles' && !pileId) {
-        const data = await api<PilePage>('v1/piles?limit=100', {
-          signal: c.signal,
-        });
-        if (g === generation.current) setPiles(data.piles);
-      } else if (pileId) {
-        const data = await api<PileItems>(`v1/piles/${pileId}/items`, {
-          signal: c.signal,
-        });
-        if (g === generation.current) {
-          setItems(data.items);
-          setPile(data.pile);
-        }
-      } else {
-        const data = await api<ItemsPage>('v1/items?limit=40', {
-          signal: c.signal,
-        });
-        if (g === generation.current) {
-          setItems(data.items);
-          setCursor(data.nextCursor);
-        }
-      }
-      if (pileList) {
-        const data = await pileList;
-        if (g === generation.current) setPiles(data.piles);
-      }
-    })()
+    const c = new AbortController();
+    api<PilePage>('v1/piles?limit=100', { signal: c.signal })
+      .then((data) => {
+        setPiles(data.piles);
+        setError('');
+      })
       .catch((e) => {
         if (!c.signal.aborted) setError(errorMessage(e));
       })
       .finally(() => {
         if (!c.signal.aborted) setLoading(false);
       });
-    return () => {
-      c.abort();
-      generation.current = g + 1;
-    };
-  }, [view, pileId, desk.epoch]);
-  async function more() {
-    if (loading || !cursor) return;
-    const g = generation.current;
-    setLoading(true);
-    try {
-      const data = await api<ItemsPage>(
-        `v1/items?limit=40&cursor=${encodeURIComponent(cursor)}`,
-      );
-      if (g === generation.current) {
-        setItems((old) => [
-          ...old,
-          ...data.items.filter(
-            (i) => !old.some((o) => keyOf(o.ref) === keyOf(i.ref)),
-          ),
-        ]);
-        setCursor(data.nextCursor);
-      }
-    } catch (e) {
-      if (e instanceof APIError && e.code === 'cursor_stale') {
-        setSelected([]);
-        desk.refresh();
-        setResult(
-          'Workspace changed. Restarted the list; selection was cleared.',
-        );
-      } else setError(errorMessage(e));
-    } finally {
-      if (g === generation.current) setLoading(false);
-    }
-  }
-  const visible = pile
+    return () => c.abort();
+  }, [desk.epoch]);
+  if (pile)
+    return (
+      <PileDetail
+        key={pile.id}
+        pile={pile}
+        piles={piles}
+        setPiles={setPiles}
+        onPile={setPile}
+        onBack={back}
+        onOpenText={onOpenText}
+      />
+    );
+  const q = query.trim().toLocaleLowerCase();
+  const visible = q
+    ? piles.filter((p) => p.name.toLocaleLowerCase().includes(q))
+    : piles;
+  return (
+    <section className="dk-surface" aria-labelledby="piles-title">
+      <ScreenTitle
+        id="piles-title"
+        title="Piles"
+        subtitle="Group related things. One item can sit in several piles."
+        accent="page"
+        aside={
+          <Button onClick={() => setCreating(true)}>
+            <Plus aria-hidden="true" /> New pile
+          </Button>
+        }
+      />
+      {piles.length > 6 && (
+        <label className="dk-search" htmlFor="pile-search">
+          <Search aria-hidden="true" />
+          <span className="sr-only">Find a pile</span>
+          <input
+            id="pile-search"
+            type="search"
+            placeholder="Find a pile"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </label>
+      )}
+      {error ? (
+        <Empty
+          title="Piles didn’t load"
+          action={<Button onClick={desk.refresh}>Try again</Button>}
+        >
+          {error}
+        </Empty>
+      ) : loading ? (
+        <SkeletonCards />
+      ) : !piles.length ? (
+        <Empty
+          title="No piles yet"
+          action={
+            <Button onClick={() => setCreating(true)}>
+              <Plus aria-hidden="true" /> Start a pile
+            </Button>
+          }
+        >
+          Piles keep related things together, like receipts for a trip. On Desk
+          you can also drag one item onto another.
+        </Empty>
+      ) : !visible.length ? (
+        <Empty
+          title={`No pile called “${query.trim()}”`}
+          action={
+            <Button variant="outline" onClick={() => setQuery('')}>
+              Clear
+            </Button>
+          }
+        />
+      ) : (
+        <ul className="dk-piles">
+          {visible.map((p) => (
+            <li key={p.id}>
+              <PileCover pile={p} onOpen={() => navigatePile(p)} />
+            </li>
+          ))}
+        </ul>
+      )}
+      {creating && (
+        <PileForm
+          onClose={() => setCreating(false)}
+          onDone={(created) => {
+            desk.refresh();
+            if (created) {
+              toast.add({ title: `${created.name} is ready`, type: 'success' });
+              navigatePile(created);
+            }
+          }}
+        />
+      )}
+    </section>
+  );
+}
+
+function PileDetail({
+  pile,
+  piles,
+  setPiles,
+  onPile,
+  onBack,
+  onOpenText,
+}: {
+  pile: Pile;
+  piles: Pile[];
+  setPiles: (update: (old: Pile[]) => Pile[]) => void;
+  onPile: (pile: Pile | null) => void;
+  onBack: () => void;
+  onOpenText: (clip: Clip) => void;
+}) {
+  const desk = useDesk();
+  const open = useOpen(onOpenText);
+  const [items, setItems] = useState<SharedItem[]>([]),
+    [loading, setLoading] = useState(true),
+    [error, setError] = useState(''),
+    [query, setQuery] = useState(''),
+    [busy, setBusy] = useState(false),
+    [form, setForm] = useState(false),
+    [deleting, setDeleting] = useState(false),
+    [adding, setAdding] = useState(false),
+    [removal, setRemoval] = useState<{
+      item: SharedItem;
+      impact: MemberImpact;
+    } | null>(null);
+  const movement = useRef<Intent | null>(null);
+  useEffect(() => {
+    const c = new AbortController();
+    api<PileItems>(`v1/piles/${pile.id}/items`, { signal: c.signal })
+      .then((data) => {
+        setError('');
+        setItems(data.items);
+        onPile(data.pile);
+      })
+      .catch((e) => {
+        if (c.signal.aborted) return;
+        if (e instanceof APIError && e.status === 404) {
+          toast.add({ title: 'That pile no longer exists.', type: 'error' });
+          onBack();
+        } else setError(errorMessage(e));
+      })
+      .finally(() => {
+        if (!c.signal.aborted) setLoading(false);
+      });
+    return () => c.abort();
+  }, [pile.id, desk.epoch, onPile, onBack]);
+  const q = query.trim().toLocaleLowerCase();
+  const visible = q
     ? items.filter((i) =>
         `${i.name} ${i.preview.excerpt} ${i.preview.filename} ${i.preview.host ?? ''}`
           .toLocaleLowerCase()
-          .includes(query.toLocaleLowerCase()),
+          .includes(q),
       )
     : items;
-  const chosen = selected.flatMap((k) => {
-    const i = items.find((i) => keyOf(i.ref) === k);
-    return i ? [i] : [];
+  const selection = useSelection(visible);
+  const gestures = usePileGestures({
+    items,
+    piles,
+    setPiles,
+    selecting: selection.selecting,
+    startSelecting: selection.start,
   });
-  function toggle(item: SharedItem, range = false) {
-    const k = keyOf(item.ref);
-    setSelected((old) =>
-      selectionRange(
-        visible.map((i) => keyOf(i.ref)),
-        old,
-        anchor.current,
-        k,
-        range,
-      ),
-    );
-    anchor.current = k;
-  }
-  function clearDrag() {
-    if (touch.current?.timer) clearTimeout(touch.current.timer);
-    touch.current = null;
-    setDragged(null);
-    setDropTarget(null);
-  }
-  function targetAt(element: Element | null): PileDropTarget | null {
-    const target = element?.closest<HTMLElement>('[data-pile-drop-item],[data-pile-drop-pile]');
-    if (!target) return null;
-    const pileId = target.dataset.pileDropPile;
-    if (pileId) return { type: 'pile', pileId };
-    const key = target.dataset.pileDropItem;
-    const item = items.find((candidate) => keyOf(candidate.ref) === key);
-    return item ? { type: 'item', ref: item.ref } : null;
-  }
-  async function commitDrop(plan: PileDropPlan) {
-    setBusy(true);
-    setError('');
-    try {
-      if (plan.action === 'create') {
-        const created = await new Intent('v1/piles', 'POST', {
-          name: plan.name,
-          members: plan.members,
-        }).send<{ pile: Pile }>();
-        setPiles((old) => [created.pile, ...old]);
-        setResult(`Created ${created.pile.name} with ${plan.members.length} items.`);
-        setFormedPile(created.pile.name);
-        window.setTimeout(() => setFormedPile(''), 850);
-        desk.added({ kind: 'create', pile: created.pile, refs: plan.members });
-        setRenamePile(created.pile);
-        desk.refresh();
-      } else {
-        const target = piles.find((candidate) => candidate.id === plan.pileId) ??
-          (await api<{ pile: Pile }>(`v1/piles/${plan.pileId}`)).pile;
-        const batch = new MembershipBatch(target, plan.members);
-        batch.confirm();
-        const addedRefs: ItemReference[] = [];
-        while (batch.remaining.length) {
-          const outcome = await batch.step();
-          if (outcome?.changed) addedRefs.push(outcome.item.ref);
-        }
-        setResult(`Added ${plan.members.length} item${plan.members.length === 1 ? '' : 's'} to ${target.name}.`);
-        if (addedRefs.length)
-          desk.added({ kind: 'add', pile: target, refs: addedRefs });
-        desk.refresh();
-      }
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setBusy(false);
-    }
-  }
-  function drop(item: SharedItem, target: import('@/lib/pile-gestures').PileDropTarget | null) {
-    if (!target) return;
-    const plan = planPileDrop(item.ref, target, piles.map((candidate) => candidate.name));
-    if (plan) void commitDrop(plan);
-  }
-  function startTouch(event: PointerEvent<HTMLElement>, item: SharedItem) {
-    if (
-      event.pointerType !== 'touch' ||
-      selecting ||
-      (event.target instanceof Element && event.target.closest('button,a,input,textarea,select'))
-    )
-      return;
-    const state = { item, x: event.clientX, y: event.clientY, timer: null as ReturnType<typeof setTimeout> | null, dragging: false };
-    state.timer = setTimeout(() => {
-      setSelecting(true);
-      toggle(item);
-      touch.current = null;
-    }, 500);
-    touch.current = state;
-  }
-  function moveTouch(event: PointerEvent<HTMLElement>) {
-    const state = touch.current;
-    if (!state || event.pointerType !== 'touch') return;
-    if (!state.dragging && Math.hypot(event.clientX - state.x, event.clientY - state.y) > 12) {
-      if (state.timer) clearTimeout(state.timer);
-      state.dragging = true;
-      setDragged(state.item);
-    }
-    if (state.dragging) {
-      const target = targetAt(document.elementFromPoint(event.clientX, event.clientY));
-      setDropTarget(target?.type === 'pile' ? `pile:${target.pileId}` : target ? keyOf(target.ref) : null);
-    }
-  }
-  function endTouch(event: PointerEvent<HTMLElement>) {
-    const state = touch.current;
-    if (state?.dragging)
-      drop(state.item, targetAt(document.elementFromPoint(event.clientX, event.clientY)));
-    clearDrag();
-  }
-  async function pinAll() {
+  async function move(item: SharedItem, before: ItemReference | null) {
     if (busy) return;
     setBusy(true);
-    setError('');
-    pinRemaining.current ??= [...chosen];
-    setPinsPending(true);
-    let done = 0;
     try {
-      while (pinRemaining.current.length) {
-        if (!alive.current) break;
-        const item = pinRemaining.current[0];
-        const current = await api<SharedItem>(itemPath(item.ref));
-        if (!alive.current) break;
-        if (!current.pinned)
-          await api(sourcePath(item.ref), {
-            method: 'PATCH',
-            body: JSON.stringify({
-              action: 'pin',
-              pinned: true,
-              revision: current.revision,
-            }),
-          });
-        pinRemaining.current.shift();
-        done++;
-        setResult(
-          `${done} pins confirmed; ${pinRemaining.current.length} remaining.`,
-        );
-      }
-      pinRemaining.current = null;
-      setPinsPending(false);
-      desk.refresh();
-    } catch (e) {
-      setError(
-        `${errorMessage(e)} Retry remaining pins; confirmed items will not be repeated.`,
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function move(item: SharedItem, before: ItemReference | null) {
-    if (busy || !pile) return;
-    const focus =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-    setBusy(true);
-    setError('');
-    try {
-      movement.current ??= new Intent(`v1/piles/${pile.id}/members`, 'POST', {
+      movement.current = new Intent(`v1/piles/${pile.id}/members`, 'POST', {
         ref: item.ref,
         action: 'move',
         revision: pile.revision,
@@ -1639,448 +3117,396 @@ export function DeskSurface({
       });
       await movement.current.send();
       movement.current = null;
-      setMoveFailed(false);
-      setResult(`Moved ${item.name}. Order refreshed.`);
       desk.refresh();
     } catch (e) {
-      setError(errorMessage(e));
-      if (isConflict(e)) {
-        movement.current = null;
-        setMoveFailed(false);
-        desk.refresh();
-        setResult(
-          'Pile changed. Review the refreshed order and choose a move again.',
-        );
-      } else setMoveFailed(true);
+      toast.add({
+        title: isConflict(e)
+          ? 'This pile changed. The order has been refreshed; try again.'
+          : errorMessage(e),
+        type: 'error',
+      });
+      desk.refresh();
     } finally {
       setBusy(false);
-      requestAnimationFrame(() => {
-        if (focus?.isConnected) focus.focus();
-      });
     }
   }
-  async function open(item: SharedItem) {
-    setError('');
+  async function previewRemove(item: SharedItem) {
+    setBusy(true);
     try {
-      if (item.ref.kind === 'text')
-        onOpenText(await api<Clip>(sourcePath(item.ref)));
-      else setPreview(item);
+      const impact = await api<MemberImpact>(
+        `v1/piles/${pile.id}/members/${item.ref.kind}/${item.ref.id}/impact`,
+      );
+      setRemoval({ item, impact });
     } catch (e) {
-      setError(errorMessage(e));
+      toast.add({ title: errorMessage(e), type: 'error' });
+    } finally {
+      setBusy(false);
     }
   }
-  useEffect(() => {
-    const escape = (e: KeyboardEvent) => {
-      if (
-        e.key === 'Escape' &&
-        !(e.target instanceof HTMLInputElement) &&
-        !(e.target instanceof HTMLTextAreaElement)
-      ) {
-        setSelected([]);
-        setSelecting(false);
-      }
-    };
-    document.addEventListener('keydown', escape);
-    return () => document.removeEventListener('keydown', escape);
-  }, []);
-  const listMode = view === 'piles' && !pile;
+  const chosen = selection.selected.flatMap((k) => {
+    const i = items.find((i) => keyOf(i.ref) === k);
+    return i ? [i] : [];
+  });
+  const count = pile.memberCount ?? items.length;
   return (
-    <section className="p3-surface" aria-label="Shared workspace">
-      <ScreenTitle
-        title={pile?.name ?? (view === 'desk' ? 'Desk' : 'Piles')}
-        subtitle={
-          pile
-            ? 'References to your saved items, in your chosen order.'
-            : view === 'desk'
-              ? 'Your text, images, files and links together.'
-              : 'Gather related items without copying them.'
-        }
-        accent="page"
-      />
-      <div className="p3-toolbar">
-        {pile && (
-          <Button variant="outline" onClick={() => navigatePile(null)}>
-            All piles
-          </Button>
-        )}
-        <Button onClick={() => desk.catchInto(pile ?? undefined)}>
-          {pile ? 'Catch into this pile' : 'Catch something'}
-        </Button>
-        {!pile && (
-          <Button
-            variant="outline"
-            disabled={busy}
-            onClick={() =>
-              void commitDrop(
-                {
-                  action: 'create',
-                  name: nextPileName(piles.map((candidate) => candidate.name)),
-                  members: [],
-                },
-              )
-            }
-          >
-            New pile
-          </Button>
-        )}
-        {pile && (
-          <>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setPile(null);
-                onNavigate();
-              }}
-            >
-              Add items from Desk
-            </Button>
-            <details>
-              <summary>More</summary>
-              <Button variant="outline" onClick={() => setForm({ pile })}>
-                Rename / color
-              </Button>
-              <Button variant="outline" onClick={() => setDeleting(true)}>
-                Delete pile…
-              </Button>
-            </details>
-          </>
-        )}
-        <Button variant="outline" onClick={desk.progress}>
-          Collection progress
-        </Button>
-        <Button variant="outline" onClick={desk.refresh}>
-          Refresh
-        </Button>
-      </div>
-      <ErrorText error={error} />
-      <output>{result}</output>
-      {formedPile && (
-        <output className="p3-pile-formed" aria-live="polite">
-          {formedPile} formed
-        </output>
-      )}
-      {listMode ? (
-        <>
-          <div className="p3-grid">
-            {piles.map((p) => (
-              <PileCover
-                key={p.id}
-                pile={p}
-                dropping={dropTarget === `pile:${p.id}`}
-                onDragOver={(event) => {
-                  if (!dragged) return;
-                  event.preventDefault();
-                  event.dataTransfer.dropEffect = 'move';
-                  setDropTarget(`pile:${p.id}`);
-                }}
-                onDrop={(event) => {
-                  event.preventDefault();
-                  if (dragged) drop(dragged, { type: 'pile', pileId: p.id });
-                  clearDrag();
-                }}
-                onOpen={() => {
-                  navigatePile(p);
-                }}
-              />
-            ))}
-          </div>
-          {!loading && !piles.length && (
-            <p>No piles yet. Create one or catch something first.</p>
-          )}
-        </>
-      ) : (
-        <>
-          {pile && (
-            <label>
-              Find in this pile
-              <Input
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Name, text excerpt, filename or host"
-              />
-              <small>
-                Searches all {items.length} members by name, first 500 text
-                characters, filename and host.
-              </small>
-            </label>
-          )}
-          <div className="p3-toolbar">
-            <Button
-              variant="outline"
-              onClick={() => {
-                setSelecting(!selecting);
-                setSelected([]);
-              }}
-            >
-              Select{selecting ? ': on' : ''}
-            </Button>
-            {selecting && (
-              <>
-                <Button
-                  variant="outline"
-                  onClick={() => setSelected(visible.map((i) => keyOf(i.ref)))}
-                >
-                  Select all loaded ({visible.length})
-                </Button>
-                <Button variant="outline" onClick={() => setSelected([])}>
-                  Clear
-                </Button>
-              </>
-            )}
-          </div>
-          {(chosen.length > 0 || pinsPending) && (
-            <div className="p3-selection">
-              <span aria-live="polite">{chosen.length} selected</span>
-              <Button
-                disabled={busy || pinsPending}
-                onClick={() => desk.membership(chosen.map((i) => i.ref))}
-              >
-                Add to pile
-              </Button>
-              <Button
-                variant="outline"
-                disabled={busy}
-                onClick={() => {
-                  setSelected([]);
-                  setSelecting(false);
-                }}
-              >
-                Cancel
-              </Button>
-              <Button disabled={busy} onClick={() => void pinAll()}>
-                {pinsPending ? 'Retry remaining pins' : 'Pin selected'}
-              </Button>
-            </div>
-          )}
-          {moveFailed && (
-            <Button
-              disabled={busy}
-              onClick={() => {
-                if (items[0]) void move(items[0], null);
-              }}
-            >
-              Retry same move
-            </Button>
-          )}
-          <div className="p3-grid">
-            {visible.map((item) => {
-              const index = items.indexOf(item);
-              return (
-                <>
-                {/* oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions */}
-                <article
-                  key={keyOf(item.ref)}
-                  data-pile-drop-item={keyOf(item.ref)}
-                  draggable={!selecting}
-                  className={`p3-item ${item.pinned ? 'is-pinned' : ''} ${dropTarget === keyOf(item.ref) ? 'is-drop-target' : ''}`}
-                  onDragStart={(event) => {
-                    if (selecting) return event.preventDefault();
-                    event.dataTransfer.effectAllowed = 'move';
-                    event.dataTransfer.setData('text/plain', keyOf(item.ref));
-                    setDragged(item);
-                  }}
-                  onDragOver={(event) => {
-                    if (!dragged || keyOf(dragged.ref) === keyOf(item.ref)) return;
-                    event.preventDefault();
-                    event.dataTransfer.dropEffect = 'move';
-                    setDropTarget(keyOf(item.ref));
-                  }}
-                  onDragLeave={() =>
-                    setDropTarget((current) =>
-                      current === keyOf(item.ref) ? null : current,
-                    )
-                  }
-                  onDrop={(event) => {
-                    event.preventDefault();
-                    if (dragged) drop(dragged, { type: 'item', ref: item.ref });
-                    clearDrag();
-                  }}
-                  onDragEnd={clearDrag}
-                  onPointerDown={(event) => startTouch(event, item)}
-                  onPointerMove={moveTouch}
-                  onPointerUp={endTouch}
-                  onPointerCancel={clearDrag}
-                >
-                  {selecting && (
-                    <label className="p3-select">
-                      <input
-                        type="checkbox"
-                        checked={selected.includes(keyOf(item.ref))}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          toggle(item, e.shiftKey);
-                        }}
-                        onChange={() => {}}
-                        onKeyDown={(e) => {
-                          if (e.key === ' ') {
-                            e.preventDefault();
-                            toggle(item, e.shiftKey);
-                          }
-                        }}
-                      />{' '}
-                      Select {item.name || 'item'}
-                    </label>
-                  )}
-                  <small>
-                    {pile ? `${index + 1} of ${items.length} · ` : ''}
-                    {item.preview.host ?? item.displayKind}
-                  </small>
-                  <h2>{item.name || 'Untitled'}</h2>
-                  {item.ref.kind === 'text' && (
-                    <p className="p3-excerpt">{item.preview.excerpt}</p>
-                  )}
-                  {item.ref.kind === 'image' && (
-                    <Image
-                      unoptimized
-                      width={600}
-                      height={400}
-                      loading="lazy"
-                      src={`/api/v1/images/${item.ref.id}/file`}
-                      alt={item.name}
-                      className="p3-thumbnail"
-                    />
-                  )}
-                  <Protection item={item} />
-                  <div className="actions">
-                    {item.capabilities.open ? (
-                      <a
-                        className="button-secondary"
-                        href={item.preview.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        Open {item.preview.host} ↗
-                      </a>
-                    ) : (
-                      <Button variant="outline" onClick={() => void open(item)}>
-                        {item.ref.kind === 'text'
-                          ? 'Open editor'
-                          : 'Preview / download'}
-                      </Button>
-                    )}
-                    <Button
-                      variant="outline"
-                      onClick={() => desk.membership([item.ref])}
-                    >
-                      Add to pile / remove…
-                    </Button>
-                    {item.contentKind === 'link' && (
-                      <Button
-                        variant="outline"
-                        onClick={() => setPreview(item)}
-                      >
-                        Edit link / delete…
-                      </Button>
-                    )}
-                  </div>
-                  {pile && (
-                    <div className="p3-order" aria-label={`Order ${item.name}`}>
-                      <Button
-                        variant="ghost"
-                        disabled={busy || moveFailed || index === 0}
-                        onClick={() => void move(item, items[index - 1].ref)}
-                      >
-                        Move up
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        disabled={
-                          busy || moveFailed || index === items.length - 1
-                        }
-                        onClick={() =>
-                          void move(item, items[index + 2]?.ref ?? null)
-                        }
-                      >
-                        Move down
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        disabled={busy || moveFailed || index === 0}
-                        onClick={() => void move(item, items[0].ref)}
-                      >
-                        To top
-                      </Button>
-                    </div>
-                  )}
-                </article>
-                </>
-              );
-            })}
-          </div>
-          {!loading && !visible.length && (
-            <p>
-              {query
-                ? 'No matches in this pile.'
-                : 'No items yet. Catch something to get started.'}
-            </p>
-          )}
-          {cursor && (
-            <Button disabled={loading} onClick={() => void more()}>
-              Load more
-            </Button>
-          )}
-        </>
-      )}
-      {dragged && piles.length > 0 && (
-        <aside className="p3-drop-shelf" aria-label="Pile drop targets">
-          <strong>Drop into a pile</strong>
+    <section className="dk-surface" aria-labelledby="pile-title">
+      <header className={`dk-pile-head`}>
+        <button type="button" className="dk-back" onClick={onBack}>
+          <ArrowLeft aria-hidden="true" /> Piles
+        </button>
+        <div className="dk-pile-heading">
+          <span
+            className={`dk-pile-swatch p3-${pile.color}`}
+            aria-hidden="true"
+          />
           <div>
-            {piles.map((candidate) => (
-              <button
-                key={candidate.id}
-                type="button"
-                data-pile-drop-pile={candidate.id}
-                className={dropTarget === `pile:${candidate.id}` ? 'is-drop-target' : ''}
-                onDragOver={(event) => {
-                  event.preventDefault();
-                  event.dataTransfer.dropEffect = 'move';
-                  setDropTarget(`pile:${candidate.id}`);
-                }}
-                onDrop={(event) => {
-                  event.preventDefault();
-                  drop(dragged, { type: 'pile', pileId: candidate.id });
-                  clearDrag();
-                }}
-              >
-                {candidate.name}
-              </button>
-            ))}
+            <h1 id="pile-title">{pile.name}</h1>
+            <p>
+              {loading && !pile.revision
+                ? 'Opening…'
+                : `${count} item${count === 1 ? '' : 's'}`}
+            </p>
           </div>
-        </aside>
+        </div>
+        <div className="dk-pile-actions">
+          <Button disabled={!pile.revision} onClick={() => setAdding(true)}>
+            <Plus aria-hidden="true" /> Add items
+          </Button>
+          <Menu>
+            <MenuTrigger
+              className="dk-icon-button"
+              aria-label={`Options for ${pile.name}`}
+              disabled={!pile.revision}
+            >
+              <MoreHorizontal aria-hidden="true" />
+            </MenuTrigger>
+            <MenuContent>
+              <MenuItem onClick={() => setForm(true)}>
+                <Pencil aria-hidden="true" /> Rename or recolor
+              </MenuItem>
+              <MenuItem
+                disabled={!items.length}
+                onClick={() => selection.start()}
+              >
+                <ListChecks aria-hidden="true" /> Select items
+              </MenuItem>
+              <MenuItem onClick={desk.refresh}>
+                <RefreshCw aria-hidden="true" /> Refresh
+              </MenuItem>
+              <MenuSeparator />
+              <MenuItem destructive onClick={() => setDeleting(true)}>
+                <Trash2 aria-hidden="true" /> Delete pile…
+              </MenuItem>
+            </MenuContent>
+          </Menu>
+        </div>
+      </header>
+      {items.length > 6 && (
+        <label className="dk-search" htmlFor="pile-item-search">
+          <Search aria-hidden="true" />
+          <span className="sr-only">Search this pile</span>
+          <input
+            id="pile-item-search"
+            type="search"
+            placeholder={`Search ${pile.name}`}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </label>
       )}
-      {loading && <output>Loading…</output>}
-      {renamePile && (
-        <InlinePileRename
-          pile={renamePile}
-          onDone={(updated) => {
-            setPiles((current) => current.map((row) => row.id === updated.id ? updated : row));
-            setRenamePile(null);
-            desk.refresh();
-          }}
-          onCancel={() => setRenamePile(null)}
+      {selection.selecting && (
+        <SelectionBar
+          chosen={chosen}
+          onDone={selection.stop}
+          onSelectAll={() =>
+            selection.setSelected(visible.map((i) => keyOf(i.ref)))
+          }
         />
+      )}
+      {gestures.rename}
+      {error ? (
+        <Empty
+          title="This pile didn’t load"
+          action={<Button onClick={desk.refresh}>Try again</Button>}
+        >
+          {error}
+        </Empty>
+      ) : loading && !items.length ? (
+        <SkeletonCards />
+      ) : !items.length ? (
+        <Empty
+          title="This pile is empty"
+          action={
+            <Button onClick={() => setAdding(true)}>
+              <Plus aria-hidden="true" /> Add items
+            </Button>
+          }
+        >
+          Add things already on Desk, or something new.
+        </Empty>
+      ) : !visible.length ? (
+        <Empty
+          title={`Nothing in ${pile.name} matches “${query.trim()}”`}
+          action={
+            <Button variant="outline" onClick={() => setQuery('')}>
+              Clear search
+            </Button>
+          }
+        />
+      ) : (
+        <ul className="dk-grid">
+          {visible.map((item) => {
+            const index = items.indexOf(item);
+            return (
+              <li key={keyOf(item.ref)}>
+                <ItemCard
+                  item={item}
+                  onOpen={() => void open(item)}
+                  selecting={selection.selecting}
+                  selected={selection.selected.includes(keyOf(item.ref))}
+                  onToggle={(range) => selection.toggle(item, range)}
+                  gesture={gestures.card(item)}
+                  tools={{
+                    pile,
+                    index,
+                    count: items.length,
+                    busy,
+                    move: (before) => void move(item, before),
+                    up: items[index - 1]?.ref ?? null,
+                    down: items[index + 2]?.ref ?? null,
+                    top: items[0]?.ref ?? null,
+                    remove: () => void previewRemove(item),
+                  }}
+                />
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {gestures.shelf}
+      {adding && (
+        <AddItemsDialog pile={pile} onClose={() => setAdding(false)} />
       )}
       {form && (
         <PileForm
-          {...form}
-          onClose={() => setForm(null)}
+          pile={pile}
+          onClose={() => setForm(false)}
           onDone={desk.refresh}
         />
       )}
-      {deleting && pile && (
+      {deleting && (
         <DeletePileDialog
           pile={pile}
           onClose={() => setDeleting(false)}
           onDone={() => {
-            setPile(null);
+            toast.add({ title: `Deleted ${pile.name}`, type: 'success' });
+            desk.refresh();
+            onBack();
+          }}
+        />
+      )}
+      {removal && (
+        <RemoveDialog
+          pile={pile}
+          item={removal.item}
+          impact={removal.impact}
+          onClose={() => setRemoval(null)}
+          onDone={(out) => {
+            desk.removed({
+              kind: 'remove',
+              itemName: removal.item.name,
+              pileName: pile.name,
+              pileId: pile.id,
+              ref: removal.item.ref,
+              operationId: out.operationId,
+              revision: out.pileRevision,
+            });
             desk.refresh();
           }}
         />
       )}
-      {preview && (
-        <ItemPreview item={preview} onClose={() => setPreview(null)} />
-      )}
     </section>
+  );
+}
+
+/** Add things already on Desk to a pile, or start a new capture into it. */
+function AddItemsDialog({
+  pile,
+  onClose,
+}: {
+  pile: Pile;
+  onClose: () => void;
+}) {
+  const desk = useDesk();
+  const [query, setQuery] = useState(''),
+    [items, setItems] = useState<SharedItem[]>([]),
+    [cursor, setCursor] = useState<string | null>(null),
+    [loading, setLoading] = useState(true),
+    [chosen, setChosen] = useState<ItemReference[]>([]),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState(''),
+    [progress, setProgress] = useState(''),
+    [started, setStarted] = useState(false);
+  const batch = useRef<MembershipBatch | null>(null);
+  const params = itemQuery('all', query);
+  useEffect(() => {
+    const c = new AbortController();
+    const timer = setTimeout(
+      () => {
+        setLoading(true);
+        void loadItems(params, 40, c.signal)
+          .then((r) => {
+            setItems(r.items);
+            setCursor(r.cursor);
+            setError('');
+          })
+          .catch((e) => {
+            if (!c.signal.aborted) setError(errorMessage(e));
+          })
+          .finally(() => {
+            if (!c.signal.aborted) setLoading(false);
+          });
+      },
+      query ? 250 : 0,
+    );
+    return () => {
+      clearTimeout(timer);
+      c.abort();
+    };
+  }, [params, query]);
+  async function more() {
+    if (!cursor || loading) return;
+    setLoading(true);
+    try {
+      const data = await api<ItemsPage>(
+        `v1/items?limit=40${params ? '&' + params : ''}&cursor=${encodeURIComponent(cursor)}`,
+      );
+      setItems((old) => [
+        ...old,
+        ...data.items.filter(
+          (i) => !old.some((o) => keyOf(o.ref) === keyOf(i.ref)),
+        ),
+      ]);
+      setCursor(data.nextCursor);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+  async function add() {
+    if (busy || !chosen.length) return;
+    setBusy(true);
+    setError('');
+    batch.current ??= new MembershipBatch(pile, chosen);
+    setStarted(true);
+    const current = batch.current;
+    current.confirm();
+    const addedRefs: ItemReference[] = [];
+    try {
+      while (current.remaining.length) {
+        const outcome = await current.step();
+        if (outcome?.changed) addedRefs.push(outcome.item.ref);
+        setProgress(`Added ${current.done} of ${chosen.length}…`);
+      }
+      batch.current = null;
+      if (addedRefs.length) desk.added({ kind: 'add', pile, refs: addedRefs });
+      desk.refresh();
+      onClose();
+    } catch (e) {
+      setError(
+        `${current.done} of ${chosen.length} added. ${errorMessage(e)}${isConflict(e) ? ' Choose Add again to continue.' : ''}`,
+      );
+    } finally {
+      setBusy(false);
+      setProgress('');
+    }
+  }
+  return (
+    <Modal
+      title={`Add to ${pile.name}`}
+      description="Pick things already on Desk, or add something new."
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+    >
+      <Button
+        variant="outline"
+        className="dk-add-new"
+        disabled={busy}
+        onClick={() => {
+          onClose();
+          desk.catchInto(pile);
+        }}
+      >
+        <Plus aria-hidden="true" /> Something new: paste, file or scan
+      </Button>
+      <label className="dk-search" htmlFor="add-items-search">
+        <Search aria-hidden="true" />
+        <span className="sr-only">Search Desk</span>
+        <input
+          id="add-items-search"
+          type="search"
+          placeholder="Search Desk"
+          value={query}
+          disabled={busy}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+      </label>
+      <ul className="dk-pick" aria-busy={loading}>
+        {items.map((item) => {
+          const here = item.piles.some((p) => p.id === pile.id);
+          const key = keyOf(item.ref);
+          const picked = chosen.some((r) => keyOf(r) === key);
+          const { label, Icon } = kindOf(item);
+          return (
+            <li key={key}>
+              <label className={here ? 'is-here' : ''}>
+                <input
+                  type="checkbox"
+                  checked={here || picked}
+                  disabled={here || busy || started}
+                  onChange={() =>
+                    setChosen((old) =>
+                      picked
+                        ? old.filter((r) => keyOf(r) !== key)
+                        : [...old, item.ref],
+                    )
+                  }
+                />
+                <Icon aria-hidden="true" />
+                <span>
+                  <strong>{item.name || item.preview.excerpt || label}</strong>
+                  <small>{here ? 'Already in this pile' : label}</small>
+                </span>
+              </label>
+            </li>
+          );
+        })}
+      </ul>
+      {!loading && !items.length && !error && (
+        <p className="subtle">
+          {query ? 'Nothing matches.' : 'Desk is empty. Add something new.'}
+        </p>
+      )}
+      {loading && <p className="subtle">Loading…</p>}
+      {cursor && !loading && (
+        <Button variant="ghost" onClick={() => void more()}>
+          Show more
+        </Button>
+      )}
+      <ErrorText error={error} />
+      {progress && <output>{progress}</output>}
+      <div className="dk-modal-foot">
+        <Button disabled={busy || !chosen.length} onClick={() => void add()}>
+          {busy
+            ? 'Adding…'
+            : chosen.length
+              ? `Add ${chosen.length} item${chosen.length === 1 ? '' : 's'}`
+              : 'Add items'}
+        </Button>
+      </div>
+    </Modal>
   );
 }
 
@@ -2121,7 +3547,7 @@ function ItemPreview({
   return (
     <Modal
       title={item.name}
-      description={item.preview.host ?? 'Preview of your saved source.'}
+      description={`${kindOf(item).label}${item.preview.host ? ` · ${item.preview.host}` : ''} · saved ${new Date(item.createdAt).toLocaleDateString()}`}
       onClose={() => {
         if (!busy) onClose();
       }}
@@ -2138,7 +3564,7 @@ function ItemPreview({
             />
           </label>
           <label htmlFor="bookmark-url">
-            HTTPS URL
+            Link
             <Input
               id="bookmark-url"
               value={url}
@@ -2149,11 +3575,16 @@ function ItemPreview({
           <Button disabled={busy || !name.trim()} onClick={() => void edit()}>
             Save link changes
           </Button>
-          <a href={item.preview.url} target="_blank" rel="noopener noreferrer">
-            Open {item.preview.host} ↗
+          <a
+            className="button-secondary"
+            href={item.preview.url}
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <ExternalLink aria-hidden="true" /> Open {item.preview.host}
           </a>
           <p>
-            {contentProvider(item.preview.url)}. No destination is fetched until
+            {contentProvider(item.preview.url)}. The site isn’t visited until
             you open it.
           </p>
         </>
@@ -2187,8 +3618,12 @@ function ItemPreview({
             <video controls src={file} />
           )}
           {item.capabilities.download && (
-            <a href={file} download={item.preview.filename || item.name}>
-              Download original
+            <a
+              className="button-secondary"
+              href={file + '?download'}
+              download={item.preview.filename || item.name}
+            >
+              <Download aria-hidden="true" /> Download
             </a>
           )}
           {item.ref.kind === 'image' && (
@@ -2211,17 +3646,18 @@ function ItemPreview({
           )}
         </>
       )}
-      <Protection item={item} />
+      <Retention item={item} detailed />
+      <PileChips item={item} />
       <hr />
       <Button variant="outline" onClick={() => setConfirm(true)}>
-        Delete item everywhere…
+        Delete…
       </Button>
       {confirm && (
         <>
           <p>
             {item.contentKind === 'link'
-              ? 'Deletes this saved shortcut, not the remote site.'
-              : 'Deletes this source and removes it from every pile.'}{' '}
+              ? 'Deletes this saved link, not the website.'
+              : 'Deletes it from Desk and every pile.'}{' '}
             This cannot be undone.
           </p>
           <Button
@@ -2237,7 +3673,7 @@ function ItemPreview({
                 .finally(() => setBusy(false));
             }}
           >
-            Confirm delete item everywhere
+            Delete permanently
           </Button>
         </>
       )}
@@ -2246,16 +3682,34 @@ function ItemPreview({
   );
 }
 
+/* ----- Capture ----------------------------------------------------------- */
+
+/** A single HTTPS address, validated exactly as the server validates links. */
+export function detectLink(value: string): {
+  url: string | null;
+  problem: string;
+} {
+  const text = value.trim();
+  if (!text || /\s/.test(text) || !/^[a-z][a-z\d+.-]*:\/\/\S/i.test(text))
+    return { url: null, problem: '' };
+  try {
+    return { url: contentLink(text), problem: '' };
+  } catch (e) {
+    return { url: null, problem: errorMessage(e) };
+  }
+}
+
 function CatchPanel({
   pile,
   initialText = '',
+  initialFiles,
   onClose,
 }: {
   pile?: Pile;
   initialText?: string;
+  initialFiles?: File[];
   onClose: () => void;
 }) {
-  const [textDirty, setTextDirty] = useState(!!initialText);
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
@@ -2264,19 +3718,25 @@ function CatchPanel({
     };
   }, []);
   const desk = useDesk(),
-    [also, setAlso] = useState(!!pile),
+    [piles, setPiles] = useState<Pile[]>(pile ? [pile] : []),
+    [destination, setDestination] = useState(pile?.id ?? ''),
+    [text, setText] = useState(initialText),
+    [title, setTitle] = useState(''),
+    [asText, setAsText] = useState(false),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
-    [message, setMessage] = useState(''),
+    [status, setStatus] = useState(''),
     [scan, setScan] = useState(false),
-    [url, setURL] = useState(''),
-    [title, setTitle] = useState(''),
+    [dragging, setDragging] = useState(false),
     [large, setLarge] = useState<File | null>(null);
   const [failed, setFailed] = useState<ItemReference[]>([]),
     memberIntent = useRef<Intent | null>(null),
     savedDestination = useRef<Pile | undefined>(undefined),
-    working = useRef(false);
-  const linkAttempt = useRef<{ id: string; url: string; name: string } | null>(
+    [failedPile, setFailedPile] = useState(''),
+    working = useRef(false),
+    field = useRef<HTMLTextAreaElement>(null);
+  const textAttempt = useRef({ id: '', content: '' }),
+    linkAttempt = useRef<{ id: string; url: string; name: string } | null>(
       null,
     ),
     fileAttempt = useRef<{
@@ -2285,28 +3745,50 @@ function CatchPanel({
       kind: 'image' | 'document';
     } | null>(null),
     [retryFile, setRetryFile] = useState<File | null>(null);
-  async function addSaved(ref: ItemReference) {
+  const target = piles.find((p) => p.id === destination);
+  const link = asText ? { url: null, problem: '' } : detectLink(text);
+  useEffect(() => {
+    const c = new AbortController();
+    api<PilePage>('v1/piles?limit=100', { signal: c.signal })
+      .then((p) => setPiles(p.piles))
+      .catch(() => {});
+    return () => c.abort();
+  }, []);
+  const host = link.url ? new URL(link.url).hostname.replace(/^www\./, '') : '';
+  /** After a source is saved, optionally add it to the chosen pile. */
+  async function placed(ref: ItemReference) {
+    desk.saved(ref);
+    desk.caught();
     desk.refresh();
-    setMessage('Saved to your account.');
     if (!alive.current) return false;
-    if (!also || !pile) return true;
-    savedDestination.current = pile;
+    if (!target) {
+      toast.add({ title: 'Saved to Desk', type: 'success' });
+      return true;
+    }
+    savedDestination.current = target;
+    setFailedPile(target.name);
     try {
-      const current = await api<{ pile: Pile }>(`v1/piles/${pile.id}`);
+      const current = await api<{ pile: Pile }>(`v1/piles/${target.id}`);
       if (!alive.current) return false;
-      memberIntent.current = new Intent(`v1/piles/${pile.id}/members`, 'POST', {
-        ref,
-        action: 'add',
-        revision: current.pile.revision,
-      });
+      memberIntent.current = new Intent(
+        `v1/piles/${target.id}/members`,
+        'POST',
+        {
+          ref,
+          action: 'add',
+          revision: current.pile.revision,
+        },
+      );
       await memberIntent.current.send();
       memberIntent.current = null;
-      setMessage(`Saved and added to ${pile.name}.`);
+      toast.add({ title: `Saved to ${target.name}`, type: 'success' });
       desk.refresh();
       return true;
     } catch (e) {
       setFailed((old) => [...old, ref]);
-      setError(`Saved, but not added to ${pile.name}. ${errorMessage(e)}`);
+      setError(
+        `Saved to Desk, but not added to ${target.name}. ${errorMessage(e)}`,
+      );
       if (isConflict(e)) memberIntent.current = null;
       return false;
     }
@@ -2316,12 +3798,12 @@ function CatchPanel({
     working.current = true;
     setBusy(true);
     try {
-      const target = savedDestination.current,
+      const into = savedDestination.current,
         ref = failed[0];
       if (!memberIntent.current) {
-        const fresh = await api<{ pile: Pile }>(`v1/piles/${target.id}`);
+        const fresh = await api<{ pile: Pile }>(`v1/piles/${into.id}`);
         memberIntent.current = new Intent(
-          `v1/piles/${target.id}/members`,
+          `v1/piles/${into.id}/members`,
           'POST',
           { ref, action: 'add', revision: fresh.pile.revision },
         );
@@ -2330,14 +3812,80 @@ function CatchPanel({
       memberIntent.current = null;
       setFailed((old) => old.slice(1));
       setError('');
-      setMessage(`Saved item added to ${target.name}.`);
+      toast.add({ title: `Added to ${into.name}`, type: 'success' });
       desk.refresh();
+      if (failed.length <= 1) onClose();
     } catch (e) {
       setError(errorMessage(e));
       if (isConflict(e)) memberIntent.current = null;
     } finally {
       working.current = false;
       setBusy(false);
+    }
+  }
+  async function saveText() {
+    if (working.current || failed.length || !text.trim()) return;
+    working.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      if (link.url) {
+        const name = (title.trim() || host).slice(0, 120);
+        if (
+          linkAttempt.current?.url !== link.url ||
+          linkAttempt.current.name !== name
+        )
+          linkAttempt.current = {
+            id: crypto.randomUUID(),
+            url: link.url,
+            name,
+          };
+        const saved = await post<ContentItem>('v1/documents', {
+          ...linkAttempt.current,
+          kind: 'link',
+        });
+        linkAttempt.current = null;
+        setText('');
+        setTitle('');
+        if (await placed({ kind: 'document', id: saved.id })) onClose();
+      } else {
+        if (textAttempt.current.content !== text || !textAttempt.current.id)
+          textAttempt.current = { id: crypto.randomUUID(), content: text };
+        const saved = await post<Clip>('clips', {
+          id: textAttempt.current.id,
+          content: text,
+          kind: 'note',
+          pinned: false,
+          clipboardItem: true,
+        });
+        textAttempt.current = { id: '', content: '' };
+        setText('');
+        if (await placed({ kind: 'text', id: saved.id })) onClose();
+      }
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      working.current = false;
+      setBusy(false);
+    }
+  }
+  async function paste() {
+    setError('');
+    try {
+      const value = await navigator.clipboard.readText();
+      if (!value) throw new RangeError('Your clipboard has no text to paste.');
+      if (value.length > 20000)
+        throw new RangeError(
+          'That’s too long to paste here. Keep it under 20,000 characters.',
+        );
+      setText(value);
+      field.current?.focus();
+    } catch (e) {
+      setError(
+        e instanceof RangeError
+          ? e.message
+          : 'Paste straight into the box with your keyboard or touch menu.',
+      );
     }
   }
   async function upload(file: File, asDocument = false): Promise<boolean> {
@@ -2363,7 +3911,7 @@ function CatchPanel({
         }
       }
       if (!image && (file.size < 1 || file.size > CONTENT_FILE_LIMIT))
-        throw new Error('Documents must be between 1 byte and 50 MB.');
+        throw new Error('Files must be between 1 byte and 50 MB.');
       if (
         fileAttempt.current?.file !== file ||
         fileAttempt.current.kind !== (image ? 'image' : 'document')
@@ -2405,17 +3953,12 @@ function CatchPanel({
       fileAttempt.current = null;
       setRetryFile(null);
       setLarge(null);
-      const added = await addSaved({
+      return await placed({
         kind: image ? 'image' : 'document',
         id: attempt.id,
       });
-      if (added && !scan && window.matchMedia('(max-width:767px)').matches) {
-        toast.add({ title: 'Saved to your account.', type: 'success' });
-        onClose();
-      }
-      return true;
     } catch (e) {
-      setError(`${errorMessage(e)} Retry uses the same source identifier.`);
+      setError(`${errorMessage(e)} Try again; it won’t save twice.`);
       setRetryFile(file);
       return false;
     } finally {
@@ -2423,252 +3966,240 @@ function CatchPanel({
       setBusy(false);
     }
   }
-  async function link() {
-    if (working.current || failed.length) return;
-    working.current = true;
-    setBusy(true);
-    setError('');
-    try {
-      const normalized = contentLink(url);
-      if (!title.trim()) throw new Error('Enter a title.');
-      if (
-        linkAttempt.current?.url !== normalized ||
-        linkAttempt.current.name !== title
-      )
-        linkAttempt.current = {
-          id: crypto.randomUUID(),
-          url: normalized,
-          name: title,
-        };
-      const saved = await post<ContentItem>('v1/documents', {
-        ...linkAttempt.current,
-        kind: 'link',
-      });
-      linkAttempt.current = null;
-      setURL('');
-      setTitle('');
-      const added = await addSaved({ kind: 'document', id: saved.id });
-      if (added && window.matchMedia('(max-width:767px)').matches) {
-        toast.add({ title: 'Saved to your account.', type: 'success' });
-        onClose();
+  async function uploadAll(files: File[]) {
+    for (let i = 0; i < files.length; i++) {
+      if (files.length > 1)
+        setStatus(`Saving ${i + 1} of ${files.length}: ${files[i].name}`);
+      if (!(await upload(files[i]))) {
+        setStatus('');
+        return;
       }
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      working.current = false;
-      setBusy(false);
     }
+    setStatus('');
+    if (alive.current) onClose();
   }
+  const started = useRef(false);
   useEffect(() => {
-    if (!busy && !url && !title) return;
+    if (started.current || !initialFiles?.length) return;
+    started.current = true;
+    void uploadAll(initialFiles);
+    // Runs once for files pasted onto the page.
+  });
+  useEffect(() => {
+    if (!busy && !text) return;
     const protect = (e: BeforeUnloadEvent) => e.preventDefault();
     window.addEventListener('beforeunload', protect);
     return () => window.removeEventListener('beforeunload', protect);
-  }, [busy, url, title]);
+  }, [busy, text]);
+  const locked = busy || !!failed.length;
   return (
     <Modal
-      title={pile ? `Catch into ${pile.name}` : 'Catch something'}
-      description="Text and images save to Clipboard. Files, scans and links save to Documents."
+      title={pile ? `Add to ${pile.name}` : 'Add to Desk'}
+      description="Paste or write, add files, or scan paper."
       onClose={() => {
         if (
           !busy &&
           !scan &&
-          ((!url && !title && !textDirty) ||
-            window.confirm('Discard your unsaved capture?'))
+          (!text.trim() || window.confirm('Discard what you’ve written?'))
         )
           onClose();
       }}
     >
-      {pile && (
-        <label>
-          <input
-            type="checkbox"
-            checked={also}
-            disabled={busy || !!failed.length}
-            onChange={(e) => setAlso(e.target.checked)}
-          />{' '}
-          Also add to this pile
-        </label>
-      )}
-      <ClipboardText
-        locked={busy || !!failed.length}
-        onDirtyChange={setTextDirty}
-        initialText={initialText}
-        onSavingChange={setBusy}
-        onSaved={async (id) => {
-          setBusy(true);
-          try {
-            const added = await addSaved({ kind: 'text', id });
-            if (added && window.matchMedia('(max-width:767px)').matches) {
-              toast.add({ title: 'Saved to your account.', type: 'success' });
-              onClose();
-            }
-          } finally {
-            setBusy(false);
-          }
+      <form
+        className="dk-capture"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void saveText();
         }}
-      />
-      <label className="button-secondary">
-        Upload image or file
-        <input
-          type="file"
-          disabled={busy || !!failed.length}
+      >
+        <div className="dk-capture-head">
+          <label htmlFor="capture-text">Paste or write</label>
+          <button
+            type="button"
+            className="dk-text-button"
+            disabled={locked}
+            onClick={() => void paste()}
+          >
+            <ClipboardPaste aria-hidden="true" /> Paste
+          </button>
+        </div>
+        <Textarea
+          ref={field}
+          id="capture-text"
+          className="dk-capture-text"
+          placeholder="A note, a phone number, a link…"
+          value={text}
+          maxLength={20000}
+          rows={4}
+          disabled={locked}
+          // oxlint-disable-next-line jsx-a11y/no-autofocus -- The sheet exists to type into.
+          autoFocus={!initialFiles?.length}
           onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) void upload(file);
-            e.target.value = '';
+            setText(e.target.value);
+            setAsText(false);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              void saveText();
+            }
           }}
         />
-      </label>
-      <Button
-        disabled={busy || !!failed.length}
-        variant="outline"
-        onClick={() => setScan(true)}
-      >
-        Scan a document
-      </Button>
-      {large && (
-        <div>
-          <p>
-            This image exceeds the normalized Clipboard limit. Save the original
-            as a Document (up to 50 MB)?
-          </p>
-          <Button disabled={busy} onClick={() => void upload(large, true)}>
-            Save original as Document
-          </Button>
-          <Button variant="outline" onClick={() => setLarge(null)}>
-            Cancel
+        {link.url && (
+          <div className="dk-link-found">
+            <Link2 aria-hidden="true" />
+            <div>
+              <strong>Link found</strong>
+              <label htmlFor="capture-title">
+                Title
+                <Input
+                  id="capture-title"
+                  value={title}
+                  placeholder={host}
+                  maxLength={120}
+                  disabled={locked}
+                  onChange={(e) => setTitle(e.target.value)}
+                />
+              </label>
+              <button
+                type="button"
+                className="dk-text-button"
+                onClick={() => setAsText(true)}
+              >
+                Save as a note instead
+              </button>
+            </div>
+          </div>
+        )}
+        {link.problem && (
+          <output className="dk-hint">
+            This will be saved as a note. Only HTTPS links without a password in
+            them can be saved as links.
+          </output>
+        )}
+        <div className="dk-capture-row">
+          <label htmlFor="capture-pile" className="dk-destination">
+            <span>Pile</span>
+            <select
+              id="capture-pile"
+              value={destination}
+              disabled={locked}
+              onChange={(e) => setDestination(e.target.value)}
+            >
+              <option value="">None, just Desk</option>
+              {piles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <Button type="submit" disabled={locked || !text.trim()}>
+            {busy && !status ? 'Saving…' : link.url ? 'Save link' : 'Save'}
           </Button>
         </div>
+      </form>
+      <div className="dk-capture-or" aria-hidden="true">
+        <span>or</span>
+      </div>
+      {/* oxlint-disable-next-line jsx-a11y/no-static-element-interactions -- Dropping is a shortcut for the file buttons inside. */}
+      <div
+        className={`dk-capture-files${dragging ? ' is-dragging' : ''}`}
+        onDragOver={(e) => {
+          if (![...e.dataTransfer.types].includes('Files')) return;
+          e.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(e) => {
+          setDragging(false);
+          const files = [...e.dataTransfer.files];
+          if (!files.length || locked) return;
+          e.preventDefault();
+          void uploadAll(files);
+        }}
+      >
+        <label className={`dk-capture-choice${locked ? ' is-disabled' : ''}`}>
+          <Upload aria-hidden="true" />
+          <span>
+            <strong>Add files</strong>
+            <small>Photos, PDFs, anything up to 50 MB</small>
+          </span>
+          <input
+            type="file"
+            multiple
+            disabled={locked}
+            onChange={(e) => {
+              const files = [...(e.target.files ?? [])];
+              e.target.value = '';
+              if (files.length) void uploadAll(files);
+            }}
+          />
+        </label>
+        <button
+          type="button"
+          className="dk-capture-choice"
+          disabled={locked}
+          onClick={() => setScan(true)}
+        >
+          <ScanLine aria-hidden="true" />
+          <span>
+            <strong>Scan</strong>
+            <small>Photograph paper into a PDF</small>
+          </span>
+        </button>
+      </div>
+      {(status || (busy && !text)) && (
+        <output className="dk-hint" aria-live="polite">
+          {status || 'Saving…'}
+        </output>
       )}
-      {retryFile && (
+      {target && !failed.length && (
+        <p className="dk-hint">Everything you add here also goes on Desk.</p>
+      )}
+      {large && (
+        <div className="dk-hint">
+          <p>
+            This image is too large to save as a picture. Save the original file
+            instead (up to 50 MB)?
+          </p>
+          <div className="actions">
+            <Button disabled={busy} onClick={() => void upload(large, true)}>
+              Save original file
+            </Button>
+            <Button variant="outline" onClick={() => setLarge(null)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+      <ErrorText error={error} />
+      {retryFile && !large && (
         <Button
           disabled={busy}
           onClick={() =>
             void upload(retryFile, fileAttempt.current?.kind === 'document')
           }
         >
-          Retry same upload
+          Try again
         </Button>
       )}
-      <details>
-        <summary>Add HTTPS link</summary>
-        <label htmlFor="capture-url">
-          URL
-          <Input
-            id="capture-url"
-            type="url"
-            value={url}
-            maxLength={2048}
-            disabled={busy}
-            onChange={(e) => {
-              setURL(e.target.value);
-              if (!title) {
-                try {
-                  setTitle(new URL(e.target.value).hostname);
-                } catch {
-                  /* incomplete input */
-                }
-              }
-            }}
-          />
-        </label>
-        <label htmlFor="capture-title">
-          Title
-          <Input
-            id="capture-title"
-            value={title}
-            maxLength={120}
-            disabled={busy}
-            onChange={(e) => setTitle(e.target.value)}
-          />
-        </label>
-        <p>Saves a shortcut. No page, favicon or metadata is fetched.</p>
-        <Button
-          disabled={busy || !url || !title || !!failed.length}
-          onClick={() => void link()}
-        >
-          Save link
-        </Button>
-      </details>
-      <output>{busy ? 'Saving…' : message}</output>
-      <ErrorText error={error} />
       {failed.length > 0 && (
         <Button disabled={busy} onClick={() => void again()}>
-          Add again — saved source only ({failed.length})
+          Add to {failedPile || 'pile'} again
         </Button>
       )}
       {scan && (
         <DocumentScanner
           open
           onClose={() => setScan(false)}
-          onSave={(file) => upload(file, true)}
+          onSave={async (file) => {
+            const ok = await upload(file, true);
+            if (ok) window.setTimeout(onClose, 0);
+            return ok;
+          }}
         />
       )}
-    </Modal>
-  );
-}
-
-/** Clipboard's existing upload path offers an explicit store choice at its limit. */
-export function OversizedImage({
-  file,
-  onClose,
-  onSaved,
-}: {
-  file: File;
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const [busy, setBusy] = useState(false),
-    [error, setError] = useState('');
-  const id = useRef(crypto.randomUUID());
-  return (
-    <Modal
-      title="Save original as a Document?"
-      description="This image exceeds the Clipboard image limit. Documents accept originals up to 50 MB. Cancel keeps it off your account."
-      onClose={() => {
-        if (!busy) onClose();
-      }}
-    >
-      <p>
-        {file.name} · {Math.ceil(file.size / 1000000)} MB
-      </p>
-      <ErrorText error={error} />
-      <Button
-        disabled={busy || file.size > CONTENT_FILE_LIMIT}
-        onClick={() => {
-          if (busy) return;
-          setBusy(true);
-          void (async () => {
-            const saved = await post<ContentItem & { state: string }>(
-              'v1/documents',
-              {
-                id: id.current,
-                kind: 'file',
-                name: file.name.slice(0, 120),
-                filename: file.name.slice(0, 180),
-                mime: declaredContentType(file),
-                size: file.size,
-              },
-            );
-            if (saved.state !== 'ready')
-              await api(`v1/documents/${id.current}/file`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/octet-stream' },
-                body: file,
-              });
-            onSaved();
-            onClose();
-          })()
-            .catch((e) => setError(errorMessage(e)))
-            .finally(() => setBusy(false));
-        }}
-      >
-        Save original as Document
-      </Button>
-      <Button disabled={busy} variant="outline" onClick={onClose}>
-        Cancel
-      </Button>
     </Modal>
   );
 }

@@ -312,7 +312,7 @@ export function DocumentScanner({
   const save = async () => {
     if (!pages.length || working) return;
     setError('');
-    setWorking('Saving to Documents…');
+    setWorking('Saving…');
     try {
       await paint();
       const pdf = pdfFromJpegs(
@@ -517,7 +517,7 @@ export function DocumentScanner({
           <>
             <DialogDescription>
               {pages.length
-                ? 'Add another page, or save these as one PDF in Documents.'
+                ? 'Add another page, or save these as one PDF.'
                 : 'Lay the paper on a darker surface with all four corners in view, then take a photo.'}
             </DialogDescription>
             {!!pages.length && (
