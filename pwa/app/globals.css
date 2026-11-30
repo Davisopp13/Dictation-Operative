@@ -750,14 +750,7 @@ textarea.field,
   min-width: 40px;
   min-height: var(--control-h);
 }
-.loading-state {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  gap: 10px;
-  padding: 60px;
-  color: var(--muted-foreground);
-}
+
 .empty-library {
   text-align: center;
   padding: 60px 22px;
@@ -1191,57 +1184,6 @@ textarea.field,
   min-width: 130px;
 }
 
-.clipboard-sync-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px 24px;
-  margin: 2px 0 20px;
-  padding: 14px 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  background: var(--card);
-}
-.clipboard-sync-summary {
-  min-width: 0;
-  display: grid;
-  gap: 3px;
-}
-.clipboard-sync-summary strong {
-  color: var(--foreground);
-  font-size: 14px;
-  line-height: 1.3;
-}
-.clipboard-sync-summary span {
-  color: var(--muted-foreground);
-  font-size: 13px;
-  line-height: 1.45;
-  overflow-wrap: anywhere;
-}
-.clipboard-sync-controls {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 12px;
-}
-.clipboard-sync-controls output {
-  max-width: 320px;
-  text-align: right;
-}
-@media (max-width: 850px) {
-  .clipboard-sync-bar {
-    align-items: stretch;
-    flex-direction: column;
-  }
-  .clipboard-sync-controls {
-    justify-content: space-between;
-  }
-  .clipboard-sync-controls output {
-    text-align: left;
-  }
-}
-
 /* Device pairing follows the workspace's existing blue and white surfaces. */
 .pairing-panel {
   padding: 20px;
@@ -1348,7 +1290,6 @@ textarea.field,
   .entry-brand img { width: 44px; height: 44px; }
   .entry-card { padding: 24px 20px; }
 }
-
 
 /* Keyboard focus is visible on every interactive surface, and only on
    keyboard focus — the old ring fired on mouse clicks too.
@@ -1756,31 +1697,14 @@ a:focus-visible {
   border-radius: var(--r-sm);
 }
 
-/* Saved Clipboard images share the library's surfaces and controls. */
-.clipboard-images { padding: 1.25rem; margin-bottom: 1.5rem; }
-.clipboard-images:focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
-.clipboard-images-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; }
-.clipboard-images h2 { font-size: 1.15rem; font-weight: 650; }
-.clipboard-images-heading p, .clipboard-image-details p { font-size: .875rem; color: var(--muted-foreground); margin: .4rem 0; }
-.clipboard-image-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); gap: 1rem; margin-top: 1rem; }
-.clipboard-image-card { border: 1px solid var(--border); border-radius: .75rem; overflow: hidden; min-width: 0; }
-.clipboard-image-preview { display: flex; width: 100%; height: 180px; align-items: center; justify-content: center; background: var(--muted); cursor: pointer; }
-.clipboard-image-preview img { width: 100%; height: 100%; object-fit: contain; }
-.clipboard-image-details { padding: .9rem; }
-.clipboard-image-details strong { display: block; overflow-wrap: anywhere; font-size: .9rem; }
-.clipboard-image-full { width: 100%; max-height: 60vh; object-fit: contain; }
-
 /* Mobile workspace: content first, controls within comfortable thumb reach. */
 .mobile-header-actions, .mobile-library-options { display: none; }
 .library-filter-fields { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
 .library-filter-fields .field-label { flex: 1; min-width: 130px; margin: 0; }
-.mobile-menu-sheet { max-height: 85dvh; overflow-y: auto; overscroll-behavior: contain; border-radius: 24px 24px 0 0; padding-bottom: max(20px, env(safe-area-inset-bottom)); }
-.mobile-menu-sheet [data-slot='sheet-header'] { padding: 24px 24px 8px; padding-right: 64px; }
+
 .mobile-menu-items { display: grid; gap: 6px; padding: 0 16px; }
 .mobile-menu-items > button { justify-content: flex-start; min-height: 52px; padding: 12px 16px; font-size: 16px; gap: 14px; }
-.mobile-library-fields { display: grid; gap: 16px; padding: 0 24px; }
-.mobile-library-fields .actions { margin: 0; }
-.mobile-library-fields .actions > button { flex: 1; }
+
 .editor-organization { margin: 16px 0; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
 .editor-organization summary { display: list-item; cursor: pointer; min-height: 44px; padding: 12px 0; color: var(--muted-foreground); font-size: 14px; }
 .editor-organization[open] summary { margin-bottom: 8px; }
@@ -1821,14 +1745,14 @@ a:focus-visible {
   .library-desktop-filters, .library-desktop-action { display: none; }
   .mobile-library-options { display: inline-flex; min-height: 48px; padding-inline: 12px; gap: 6px; }
   .mobile-library-options > span { font-size: 14px; }
-  .mobile-library-fields .library-filter-fields { display: grid; grid-template-columns: 1fr; }
+
   .thought-card { padding: 14px 12px; gap: 10px; }
   .thought-main h3, .thought-open { overflow-wrap: anywhere; }
   .thought-meta { flex-wrap: wrap; gap: 4px 10px; }
   .selection-bar { padding: 12px; gap: 8px; }
   .selection-bar > span { flex-basis: 100%; font-size: 14px; }
   .empty-library { padding: 28px 18px; }
-  .loading-state { padding: 28px 12px; }
+
   .stage { min-height: 280px; padding: 22px 18px; }
   .stage-compact { min-height: 240px; }
   .capture-secondary { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 16px; }
@@ -1836,34 +1760,11 @@ a:focus-visible {
   .capture-secondary > button:last-child { grid-column: 1 / -1; }
   .template-disclosure { margin-top: 8px; }
   .capture-grid > aside { display: none; }
-  .clipboard-images { padding: 16px; border-radius: 18px; }
-  .clipboard-images-heading { gap: 8px; }
-  .clipboard-images-heading > .actions { display: grid; grid-template-columns: 1fr 1fr; width: 100%; margin-top: 4px; gap: 8px; }
-  .clipboard-images-heading .control { padding-inline: 8px; white-space: normal; }
-  .clipboard-images-heading p { line-height: 1.5; }
-  .clipboard-image-grid { gap: 12px; }
-  .clipboard-image-preview { height: 190px; }
-  .clipboard-image-details .actions { margin-top: 12px; }
-  .clipboard-image-details .actions > button:first-child { flex: 1; }
-  .clipboard-image-details .actions > a { display: inline-flex; align-items: center; justify-content: center; }
-  .clipboard-image-full { max-height: 48dvh; }
+
 }
 
 @media (max-width: 700px) {
   .shape-sheet > button, .overflow-sheet button { min-height: 44px; }
-  .clipboard-images > output { display: block; margin-block: 12px; }
-}
-
-.clipboard-filters { margin-bottom: 16px; }
-.clipboard-filters > button { min-width: 76px; }
-.clipboard-combined { margin-top: 20px; }
-.clipboard-combined h2 { font-size: 1.15rem; font-weight: 650; }
-.clipboard-feed { margin-top: 20px; }
-.clipboard-feed .clipboard-image-card { display: grid; grid-template-columns: minmax(120px, 180px) minmax(0, 1fr); background: var(--card); }
-.clipboard-feed .clipboard-image-preview { height: 150px; }
-@media (max-width: 520px) {
-  .clipboard-feed .clipboard-image-card { grid-template-columns: 1fr; }
-  .clipboard-feed .clipboard-image-preview { height: 180px; }
 }
 
 /* Public account entry */
@@ -1949,36 +1850,14 @@ a:focus-visible {
   .guide-flow span svg { display: none; }
 }
 
-/* Deliberately saved files and Drive shortcuts, separate from Clipboard. */
-.content-tray { min-width: 0; }
-.content-policy { font-size: .875rem; line-height: 1.6; margin-block: .75rem; }
-.content-add-actions, .content-filters { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
-.content-file-control { display: grid; gap: .4rem; font-size: .9rem; font-weight: 600; }
-.content-file-control input { max-width: 100%; font-size: .875rem; }
-.content-file-control input::file-selector-button { background: var(--secondary); color: var(--secondary-foreground); padding: .65rem .85rem; border: 1px solid var(--border); border-radius: .6rem; cursor: pointer; }
-.content-quota { display: grid; gap: .4rem; font-size: .875rem; margin-block: 1.25rem; }
-.content-quota progress { width: 100%; height: .75rem; accent-color: var(--primary); }
-.content-search { display: flex; align-items: center; gap: .4rem; flex: 1; min-width: min(100%, 240px); }
-.content-pinned { display: flex; align-items: center; gap: .5rem; white-space: nowrap; font-size: .875rem; min-height: 44px; }
-.content-pinned input { width: 18px; height: 18px; accent-color: var(--primary); }
+/* Status and errors shared by the scanner, PDF preview and printing. */
+
 .content-status { display: flex; align-items: center; gap: .5rem; min-height: 1.5rem; margin-block: .75rem; }
 .content-status svg { width: 18px; }
 .content-error { color: var(--destructive); margin-block: .75rem; overflow-wrap: anywhere; }
-.content-list { display: grid; gap: .75rem; list-style: none; padding: 0; }
-.content-card { display: flex; gap: 1rem; padding: 1rem; border: 1px solid var(--border); border-radius: .85rem; background: var(--card); }
-.content-card-icon { color: var(--primary); flex-shrink: 0; }
-.content-card-details { min-width: 0; flex: 1; }
-.content-card-details h2 { display: flex; align-items: center; gap: .5rem; font-size: 1rem; font-weight: 650; overflow-wrap: anywhere; }
-.content-card-details p { font-size: .875rem; overflow-wrap: anywhere; margin-block: .4rem .75rem; }
-.content-card .actions { flex-wrap: wrap; }
-.content-link { display: inline-flex; align-items: center; gap: .4rem; min-height: 44px; padding-inline: .4rem; font-size: .875rem; }
-.content-empty { text-align: center; border: 1px dashed var(--border); border-radius: 1rem; padding: 2rem 1rem; }
-.content-empty > svg { margin: 0 auto .75rem; color: var(--primary); }
-.content-empty h2 { font-size: 1.1rem; font-weight: 600; margin-bottom: .5rem; }
-.content-empty p { color: var(--muted-foreground); max-width: 32rem; margin: auto; }
+
 .content-link-form { display: grid; gap: .65rem; }
-.content-player { width: 100%; max-height: 55dvh; }
-.content-image { object-fit: contain; border-radius: var(--r-md); }
+
 .document-preview-dialog { width: min(960px, calc(100vw - 2rem)); max-width: min(960px, calc(100vw - 2rem)); max-height: 90dvh; overflow-y: auto; }
 .document-preview-dialog [data-slot="dialog-title"] { padding-right: 2rem; overflow-wrap: anywhere; }
 .pdf-preview { min-width: 0; display: grid; gap: .75rem; }
@@ -1997,22 +1876,11 @@ a:focus-visible {
 .document-print-preview img { max-width: 100%; max-height: 35dvh; object-fit: contain; margin: auto; }
 .document-text-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
 .document-print-frame { position: fixed; left: -20000px; top: 0; width: 816px; height: 1056px; border: 0; pointer-events: none; }
-.content-tray :is(a,input):focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
+
 @media (max-width: 767px) {
   .mobile-nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .content-card { gap: .65rem; padding: .85rem; }
-  .content-filters { gap: .5rem; }
-  .content-search { flex-basis: 100%; }
-  .content-add-actions > * { width: 100%; }
-  .content-card .actions button { min-height: 44px; }
 }
 
-.content-quota progress { border: 0; border-radius: .5rem; overflow: hidden; }
-.content-quota progress::-webkit-progress-bar { background: var(--muted); }
-.content-quota progress::-webkit-progress-value { background: var(--primary); }
-.content-quota progress::-moz-progress-bar { background: var(--primary); }
-
 @media (max-width: 767px) {
-  .content-add-actions button, .content-filters button, .content-dialog button { min-height: 44px; }
-  .content-file-control input { min-height: 44px; }
+  .content-dialog button { min-height: 44px; }
 }

@@ -33,7 +33,6 @@ import { SettingsPage, type SettingsState } from '@/components/do/settings';
 import { SyncDialog } from '@/components/do/sync';
 import { ClipEditor } from '@/components/do/editor';
 import { api, post, errorMessage, download } from '@/lib/client';
-import { ClipboardSyncProvider } from './clipboard-sync';
 import { type Clip, type ClipSummary } from '@/lib/domain';
 import { parseBackup } from '@/lib/backup';
 import {
@@ -88,7 +87,6 @@ export default function Home({
   );
   return (
     <WorkspaceToolsProvider account={account}>
-      <ClipboardSyncProvider>
         {hydrated ? (
           <DeskProvider key={account}>
             <HomeContent account={account} email={email} />
@@ -96,7 +94,6 @@ export default function Home({
         ) : (
           <output className="subtle block p-6">Opening workspace…</output>
         )}
-      </ClipboardSyncProvider>
     </WorkspaceToolsProvider>
   );
 }

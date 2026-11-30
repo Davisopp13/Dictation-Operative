@@ -212,15 +212,6 @@ export function PileChips({ item }: { item: SharedItem }) {
     </ul>
   );
 }
-/** Kept for existing imports: retention and piles together. */
-export function Protection({ item }: { item: SharedItem }) {
-  return (
-    <div className="p3-protection">
-      <PileChips item={item} />
-      <Retention item={item} detailed />
-    </div>
-  );
-}
 /** Piles and retention for a source opened outside Desk (the text editor). */
 export function ItemOrganization({
   refValue,
@@ -4209,70 +4200,6 @@ function CatchPanel({
           }}
         />
       )}
-    </Modal>
-  );
-}
-
-/** Clipboard's existing upload path offers an explicit store choice at its limit. */
-export function OversizedImage({
-  file,
-  onClose,
-  onSaved,
-}: {
-  file: File;
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const [busy, setBusy] = useState(false),
-    [error, setError] = useState('');
-  const id = useRef(crypto.randomUUID());
-  return (
-    <Modal
-      title="Save original as a Document?"
-      description="This image exceeds the Clipboard image limit. Documents accept originals up to 50 MB. Cancel keeps it off your account."
-      onClose={() => {
-        if (!busy) onClose();
-      }}
-    >
-      <p>
-        {file.name} · {Math.ceil(file.size / 1000000)} MB
-      </p>
-      <ErrorText error={error} />
-      <Button
-        disabled={busy || file.size > CONTENT_FILE_LIMIT}
-        onClick={() => {
-          if (busy) return;
-          setBusy(true);
-          void (async () => {
-            const saved = await post<ContentItem & { state: string }>(
-              'v1/documents',
-              {
-                id: id.current,
-                kind: 'file',
-                name: file.name.slice(0, 120),
-                filename: file.name.slice(0, 180),
-                mime: declaredContentType(file),
-                size: file.size,
-              },
-            );
-            if (saved.state !== 'ready')
-              await api(`v1/documents/${id.current}/file`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/octet-stream' },
-                body: file,
-              });
-            onSaved();
-            onClose();
-          })()
-            .catch((e) => setError(errorMessage(e)))
-            .finally(() => setBusy(false));
-        }}
-      >
-        Save original as Document
-      </Button>
-      <Button disabled={busy} variant="outline" onClick={onClose}>
-        Cancel
-      </Button>
     </Modal>
   );
 }
