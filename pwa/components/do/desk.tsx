@@ -1653,6 +1653,7 @@ function Thumb({ item }: { item: SharedItem }) {
           width={240}
           height={180}
           loading="lazy"
+          draggable={false}
           src={fileURL(item)}
           alt=""
         />
@@ -1830,8 +1831,10 @@ function ItemMenu({
 }
 type CardGesture = {
   draggable: boolean;
+  dragging: boolean;
   dropping: boolean;
   onDragStart: (event: DragEvent<HTMLElement>) => void;
+  onDragEnter: (event: DragEvent<HTMLElement>) => void;
   onDragOver: (event: DragEvent<HTMLElement>) => void;
   onDragLeave: () => void;
   onDrop: (event: DragEvent<HTMLElement>) => void;
@@ -1839,7 +1842,7 @@ type CardGesture = {
   onPointerDown: (event: PointerEvent<HTMLElement>) => void;
   onPointerMove: (event: PointerEvent<HTMLElement>) => void;
   onPointerUp: (event: PointerEvent<HTMLElement>) => void;
-  onPointerCancel: () => void;
+  onPointerCancel: (event: PointerEvent<HTMLElement>) => void;
 };
 function ItemCard({
   item,
@@ -1899,10 +1902,12 @@ function ItemCard({
   return (
     // oxlint-disable-next-line jsx-a11y/no-noninteractive-element-interactions -- Pointer and drag handlers add optional gestures; every action has a button.
     <article
+      data-pile-dragging={gesture.dragging || undefined}
       data-pile-drop-item={keyOf(item.ref)}
       className={`dk-card dk-kind-${item.ref.kind === 'document' ? (link ? 'link' : 'file') : item.ref.kind}${item.pinned ? ' is-pinned' : ''}${fresh ? ' is-fresh' : ''}${selected ? ' is-selected' : ''}${gesture.dropping ? ' is-drop-target' : ''}`}
       draggable={gesture.draggable}
       onDragStart={gesture.onDragStart}
+      onDragEnter={gesture.onDragEnter}
       onDragOver={gesture.onDragOver}
       onDragLeave={gesture.onDragLeave}
       onDrop={gesture.onDrop}
@@ -1929,6 +1934,7 @@ function ItemCard({
         <a
           className="dk-card-open"
           href={item.preview.url}
+          draggable={false}
           target="_blank"
           rel="noopener noreferrer"
           aria-label={`${label}, opens ${item.preview.host} in a new tab`}
@@ -1974,6 +1980,7 @@ function ItemCard({
               <a
                 className="dk-quick"
                 href={fileURL(item) + '?download'}
+                draggable={false}
                 download={item.preview.filename || item.name}
                 aria-label={`Download ${label}`}
               >
@@ -2126,12 +2133,16 @@ function usePileGestures({
     const key = keyOf(item.ref);
     return {
       draggable: !selecting && !busy,
+      dragging: dragged !== null && keyOf(dragged.ref) === key,
       dropping: dropTarget === key,
       onDragStart: (event) => {
-        if (selecting) return event.preventDefault();
+        if (selecting || busy) return event.preventDefault();
         event.dataTransfer.effectAllowed = 'move';
         event.dataTransfer.setData('text/plain', key);
         setDragged(item);
+      },
+      onDragEnter: (event) => {
+        if (dragged && keyOf(dragged.ref) !== key) event.preventDefault();
       },
       onDragOver: (event) => {
         if (!dragged || keyOf(dragged.ref) === key) return;
@@ -2194,6 +2205,7 @@ function usePileGestures({
         }
       },
       onPointerUp: (event) => {
+        if (event.pointerType !== 'touch') return;
         const state = touch.current;
         if (state?.dragging)
           drop(
@@ -2202,7 +2214,10 @@ function usePileGestures({
           );
         clear();
       },
-      onPointerCancel: clear,
+      // Native mouse drags cancel the pointer stream before reaching a target.
+      onPointerCancel: (event) => {
+        if (event.pointerType === 'touch') clear();
+      },
     };
   }
   const shelf =
@@ -2218,6 +2233,7 @@ function usePileGestures({
               className={
                 dropTarget === `pile:${candidate.id}` ? 'is-drop-target' : ''
               }
+              onDragEnter={(event) => event.preventDefault()}
               onDragOver={(event) => {
                 event.preventDefault();
                 event.dataTransfer.dropEffect = 'move';
