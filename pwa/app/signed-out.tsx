@@ -1,19 +1,16 @@
-import { ArrowRight } from 'lucide-react';
+import { env } from 'cloudflare:workers';
 import { EntryPage } from '@/components/do/entry-page';
+import { LoginForm } from '@/components/do/login-form';
+import { WelcomeIntro } from '@/components/do/welcome-intro';
+import { authReady, googleReady } from '@/lib/app-auth';
 
-/// Shown instead of the workspace when no signed-in user reached the page.
-/// Behind Cloudflare Access this only happens when Access is not yet enforcing
-/// on this hostname, so it must never redirect: a redirect to the same page
-/// would loop.
-export function SignedOut({ signInPath }: { signInPath: string }) {
+/// Shown in place of a page when nobody is signed in: the sign-in form itself,
+/// so there is no extra step through a separate page. After signing in, the
+/// visitor goes to `returnTo`, which must be a same-origin path.
+export function SignedOut({ returnTo }: { returnTo: string }) {
   return (
-    <EntryPage
-      title="Your workspace awaits"
-      description="Sign in to open your Catch-all Desk workspace and pick up where you left off."
-    >
-      <a className="entry-primary" href={signInPath} target="_top">
-        Sign in <ArrowRight size={18} aria-hidden="true" />
-      </a>
+    <EntryPage intro={<WelcomeIntro />}>
+      <LoginForm ready={authReady(env)} google={googleReady(env)} returnTo={returnTo} oauthError={false} />
     </EntryPage>
   );
 }

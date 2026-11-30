@@ -1,6 +1,6 @@
 import Link from 'next/link';
 import { ArrowLeft, ArrowRight, Download, Keyboard, Laptop } from 'lucide-react';
-import { getUser, signInPath } from '@/app/auth';
+import { getUser } from '@/app/auth';
 import { SignedOut } from '@/app/signed-out';
 import { MAC_VERSION, macRelease } from '@/lib/mac-release';
 
@@ -8,7 +8,7 @@ export const dynamic = 'force-dynamic';
 export const metadata = { title: 'Legacy Mac app — Catch-all Desk' };
 
 export default async function MacSetup() {
-  if (!(await getUser())) return <SignedOut signInPath={signInPath('/mac')} />;
+  if (!(await getUser())) return <SignedOut returnTo="/mac" />;
   return (
     <main className="windows-setup">
       <Link href="/" className="navigation-button">
