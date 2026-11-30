@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { Printer } from 'lucide-react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { Button } from '@/components/ui/button';
+import { Select } from '@/components/ui/select';
 import {
   Dialog,
   DialogContent,
@@ -176,12 +177,17 @@ export function PrintControls({
           </p>
         </>
       ) : (
-        <label className="document-paper">
+        <label className="document-paper" htmlFor="document-paper">
           Paper size
-          <select value={paper} onChange={(e) => setPaper(e.target.value)}>
-            <option value="letter">US Letter</option>
-            <option value="a4">A4</option>
-          </select>
+          <Select
+            id="document-paper"
+            value={paper}
+            onValueChange={setPaper}
+            options={[
+              { value: 'letter', label: 'US Letter' },
+              { value: 'a4', label: 'A4' },
+            ]}
+          />
         </label>
       )}
       {status && <output>{status}</output>}
