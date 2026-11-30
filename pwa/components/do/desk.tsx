@@ -3910,7 +3910,9 @@ function CatchPanel({
       setError(
         e instanceof RangeError
           ? e.message
-          : 'Paste straight into the box with your keyboard or touch menu.',
+          : e instanceof DOMException && e.name === 'NotAllowedError'
+            ? 'Clipboard access is blocked. Allow it from the lock icon in the address bar, or press Cmd+V (Ctrl+V) in the box.'
+            : 'Paste straight into the box with your keyboard or touch menu.',
       );
     }
   }
@@ -4072,6 +4074,12 @@ function CatchPanel({
           onChange={(e) => {
             setText(e.target.value);
             setAsText(false);
+          }}
+          onPaste={(e) => {
+            const files = [...e.clipboardData.files];
+            if (!files.length) return;
+            e.preventDefault();
+            void uploadAll(files);
           }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
