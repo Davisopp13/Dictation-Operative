@@ -9,7 +9,9 @@ import {
   useState,
   type ReactNode,
   type DragEvent,
-  type PointerEvent,
+  type MouseEvent,
+  type RefObject,
+  type TouchEvent as ReactTouchEvent,
 } from 'react';
 import Image from 'next/image';
 import {
@@ -1839,10 +1841,10 @@ type CardGesture = {
   onDragLeave: () => void;
   onDrop: (event: DragEvent<HTMLElement>) => void;
   onDragEnd: () => void;
-  onPointerDown: (event: PointerEvent<HTMLElement>) => void;
-  onPointerMove: (event: PointerEvent<HTMLElement>) => void;
-  onPointerUp: (event: PointerEvent<HTMLElement>) => void;
-  onPointerCancel: (event: PointerEvent<HTMLElement>) => void;
+  onTouchStart: (event: ReactTouchEvent<HTMLElement>) => void;
+  onTouchEnd: (event: ReactTouchEvent<HTMLElement>) => void;
+  onTouchCancel: () => void;
+  onContextMenu: (event: MouseEvent<HTMLElement>) => void;
 };
 function ItemCard({
   item,
@@ -1912,10 +1914,10 @@ function ItemCard({
       onDragLeave={gesture.onDragLeave}
       onDrop={gesture.onDrop}
       onDragEnd={gesture.onDragEnd}
-      onPointerDown={gesture.onPointerDown}
-      onPointerMove={gesture.onPointerMove}
-      onPointerUp={gesture.onPointerUp}
-      onPointerCancel={gesture.onPointerCancel}
+      onTouchStart={gesture.onTouchStart}
+      onTouchEnd={gesture.onTouchEnd}
+      onTouchCancel={gesture.onTouchCancel}
+      onContextMenu={gesture.onContextMenu}
     >
       {selecting ? (
         <button
@@ -2044,13 +2046,33 @@ function Empty({
 
 /* ----- Gestures: drag onto a pile, or onto an item to start a pile --------- */
 
+const pileHoldTime = 500;
+const pileDragDistance = 12;
+
+type PileTouch = {
+  item: SharedItem;
+  id: number;
+  x: number;
+  y: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  phase: 'waiting' | 'held' | 'dragging';
+};
+
+function pileDropElementAt(x: number, y: number) {
+  return document.elementFromPoint(x, y)?.closest<HTMLElement>(
+    '[data-pile-drop-item],[data-pile-drop-pile]',
+  );
+}
+
 function usePileGestures({
+  surface,
   items,
   piles,
   setPiles,
   selecting,
   startSelecting,
 }: {
+  surface: RefObject<HTMLElement | null>;
   items: SharedItem[];
   piles: Pile[];
   setPiles: (update: (old: Pile[]) => Pile[]) => void;
@@ -2062,23 +2084,57 @@ function usePileGestures({
     [dropTarget, setDropTarget] = useState<string | null>(null),
     [renamePile, setRenamePile] = useState<Pile | null>(null),
     [busy, setBusy] = useState(false);
-  const touch = useRef<{
-    item: SharedItem;
-    x: number;
-    y: number;
-    timer: ReturnType<typeof setTimeout> | null;
-    dragging: boolean;
-  } | null>(null);
-  function clear() {
+  const touch = useRef<PileTouch | null>(null);
+  const clear = useCallback(() => {
     if (touch.current?.timer) clearTimeout(touch.current.timer);
     touch.current = null;
     setDragged(null);
     setDropTarget(null);
-  }
-  function targetAt(element: Element | null): PileDropTarget | null {
-    const target = element?.closest<HTMLElement>(
-      '[data-pile-drop-item],[data-pile-drop-pile]',
-    );
+  }, []);
+  useEffect(() => {
+    const element = surface.current;
+    if (!element) return;
+    function move(event: TouchEvent) {
+      const state = touch.current;
+      if (!state) return;
+      const finger = event.touches[0];
+      if (
+        event.touches.length !== 1 ||
+        finger.identifier !== state.id ||
+        !event.cancelable
+      ) {
+        clear();
+        return;
+      }
+      const moved = Math.hypot(
+        finger.clientX - state.x,
+        finger.clientY - state.y,
+      );
+      if (state.phase === 'waiting') {
+        if (moved > pileDragDistance) clear();
+        return;
+      }
+      // Keep the browser from starting a scroll once a card has been held.
+      event.preventDefault();
+      if (moved > pileDragDistance) state.phase = 'dragging';
+      if (state.phase !== 'dragging') return;
+      const target = pileDropElementAt(finger.clientX, finger.clientY);
+      const pileId = target?.dataset.pileDropPile;
+      const targetKey = pileId ? `pile:${pileId}` : target?.dataset.pileDropItem;
+      setDropTarget(
+        targetKey && targetKey !== keyOf(state.item.ref) ? targetKey : null,
+      );
+    }
+    // React delegates touchmove passively, so register on this surface.
+    element.addEventListener('touchmove', move, { passive: false });
+    return () => {
+      element.removeEventListener('touchmove', move);
+      if (touch.current?.timer) clearTimeout(touch.current.timer);
+      touch.current = null;
+    };
+  }, [clear, surface]);
+  function targetAt(x: number, y: number): PileDropTarget | null {
+    const target = pileDropElementAt(x, y);
     if (!target) return null;
     const pileId = target.dataset.pileDropPile;
     if (pileId) return { type: 'pile', pileId };
@@ -2136,7 +2192,7 @@ function usePileGestures({
       dragging: dragged !== null && keyOf(dragged.ref) === key,
       dropping: dropTarget === key,
       onDragStart: (event) => {
-        if (selecting || busy) return event.preventDefault();
+        if (selecting || busy || touch.current) return event.preventDefault();
         event.dataTransfer.effectAllowed = 'move';
         event.dataTransfer.setData('text/plain', key);
         setDragged(item);
@@ -2158,65 +2214,54 @@ function usePileGestures({
         clear();
       },
       onDragEnd: clear,
-      onPointerDown: (event) => {
+      onTouchStart: (event) => {
+        if (event.touches.length !== 1) {
+          if (touch.current) clear();
+          return;
+        }
         if (
-          event.pointerType !== 'touch' ||
           selecting ||
+          busy ||
+          touch.current ||
           (event.target instanceof Element &&
             event.target.closest('.dk-card-foot,input,textarea,select'))
         )
           return;
-        const state = {
+        const finger = event.touches[0];
+        const state: PileTouch = {
           item,
-          x: event.clientX,
-          y: event.clientY,
-          timer: null as ReturnType<typeof setTimeout> | null,
-          dragging: false,
+          id: finger.identifier,
+          x: finger.clientX,
+          y: finger.clientY,
+          timer: null,
+          phase: 'waiting',
         };
-        // Long-press starts selecting; it never opens the card.
-        state.timer = setTimeout(() => {
-          startSelecting(item);
-          touch.current = null;
-        }, 500);
         touch.current = state;
+        state.timer = setTimeout(() => {
+          state.phase = 'held';
+          setDragged(item);
+        }, pileHoldTime);
       },
-      onPointerMove: (event) => {
+      onTouchEnd: (event) => {
         const state = touch.current;
-        if (!state || event.pointerType !== 'touch') return;
-        if (
-          !state.dragging &&
-          Math.hypot(event.clientX - state.x, event.clientY - state.y) > 12
-        ) {
-          if (state.timer) clearTimeout(state.timer);
-          state.dragging = true;
-          setDragged(state.item);
+        if (!state) return;
+        const finger = Array.from(event.changedTouches).find(
+          (candidate) => candidate.identifier === state.id,
+        );
+        if (!finger) return;
+        if (state.phase !== 'waiting') {
+          event.preventDefault();
+          if (state.phase === 'dragging')
+            drop(state.item, targetAt(finger.clientX, finger.clientY));
+          else startSelecting(state.item);
         }
-        if (state.dragging) {
-          const target = targetAt(
-            document.elementFromPoint(event.clientX, event.clientY),
-          );
-          setDropTarget(
-            target?.type === 'pile'
-              ? `pile:${target.pileId}`
-              : target
-                ? keyOf(target.ref)
-                : null,
-          );
-        }
-      },
-      onPointerUp: (event) => {
-        if (event.pointerType !== 'touch') return;
-        const state = touch.current;
-        if (state?.dragging)
-          drop(
-            state.item,
-            targetAt(document.elementFromPoint(event.clientX, event.clientY)),
-          );
         clear();
       },
-      // Native mouse drags cancel the pointer stream before reaching a target.
-      onPointerCancel: (event) => {
-        if (event.pointerType === 'touch') clear();
+      onTouchCancel: () => {
+        if (touch.current) clear();
+      },
+      onContextMenu: (event) => {
+        if (touch.current) event.preventDefault();
       },
     };
   }
@@ -2485,7 +2530,9 @@ function DeskView({
     generation = useRef(0),
     lastParams = useRef('');
   const selection = useSelection(items);
+  const pileGestureSurface = useRef<HTMLElement>(null);
   const gestures = usePileGestures({
+    surface: pileGestureSurface,
     items,
     piles,
     setPiles,
@@ -2618,7 +2665,11 @@ function DeskView({
   const inMore = moreFilters.some((f) => f.value === filter);
   const nearlyFull = storage && storage.used >= storage.limit * 0.9;
   return (
-    <section className="dk-surface" aria-labelledby="desk-title">
+    <section
+      ref={pileGestureSurface}
+      className="dk-surface"
+      aria-labelledby="desk-title"
+    >
       <ScreenTitle
         id="desk-title"
         title="Desk"
@@ -3114,7 +3165,9 @@ function PileDetail({
       )
     : items;
   const selection = useSelection(visible);
+  const pileGestureSurface = useRef<HTMLElement>(null);
   const gestures = usePileGestures({
+    surface: pileGestureSurface,
     items,
     piles,
     setPiles,
@@ -3165,7 +3218,11 @@ function PileDetail({
   });
   const count = pile.memberCount ?? items.length;
   return (
-    <section className="dk-surface" aria-labelledby="pile-title">
+    <section
+      ref={pileGestureSurface}
+      className="dk-surface"
+      aria-labelledby="pile-title"
+    >
       <header className={`dk-pile-head`}>
         <button type="button" className="dk-back" onClick={onBack}>
           <ArrowLeft aria-hidden="true" /> Piles

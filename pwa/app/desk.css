@@ -1733,6 +1733,14 @@ output.dk-notice, output.dk-count, output.dk-hint, output.settings-warning { dis
 .dk-card.is-selected { box-shadow: 0 0 0 3px var(--primary), var(--card-shadow); }
 .dk-card.is-drop-target { outline: 3px solid var(--primary); outline-offset: 3px; }
 .dk-card[draggable='true'] { touch-action: pan-y; }
+@media (any-pointer: coarse) {
+  .dk-card[draggable='true'] .dk-card-open {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .dk-card[data-pile-dragging] { box-shadow: 0 0 0 2px var(--primary), var(--card-shadow); }
+}
 @keyframes dk-arrive { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: none; } }
 .dk-card-open {
   position: relative;
