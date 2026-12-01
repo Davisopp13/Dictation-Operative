@@ -96,6 +96,7 @@ import {
 import {
   planPileDrop,
   nextPileName,
+  type PileDropChoice,
   type PileDropPlan,
   type PileDropTarget,
 } from '@/lib/pile-gestures';
@@ -2044,7 +2045,7 @@ function Empty({
   );
 }
 
-/* ----- Gestures: drag onto a pile, or onto an item to start a pile --------- */
+/* ----- Gestures: drag onto a pile or another card ------------------------- */
 
 const pileHoldTime = 500;
 const pileDragDistance = 12;
@@ -2082,6 +2083,7 @@ function usePileGestures({
   const desk = useDesk();
   const [dragged, setDragged] = useState<SharedItem | null>(null),
     [dropTarget, setDropTarget] = useState<string | null>(null),
+    [dropChoice, setDropChoice] = useState<PileDropChoice | null>(null),
     [renamePile, setRenamePile] = useState<Pile | null>(null),
     [busy, setBusy] = useState(false);
   const touch = useRef<PileTouch | null>(null);
@@ -2140,7 +2142,7 @@ function usePileGestures({
     if (pileId) return { type: 'pile', pileId };
     const key = target.dataset.pileDropItem;
     const item = items.find((candidate) => keyOf(candidate.ref) === key);
-    return item ? { type: 'item', ref: item.ref } : null;
+    return item ? { type: 'item', item } : null;
   }
   async function commit(plan: PileDropPlan) {
     setBusy(true);
@@ -2177,13 +2179,21 @@ function usePileGestures({
     }
   }
   function drop(item: SharedItem, target: PileDropTarget | null) {
-    if (!target) return;
+    if (!target || busy || dropChoice) return;
+    const key = keyOf(item.ref);
+    const source = items.find((candidate) => keyOf(candidate.ref) === key);
+    if (!source) return;
     const plan = planPileDrop(
-      item.ref,
+      source,
       target,
       piles.map((candidate) => candidate.name),
     );
-    if (plan) void commit(plan);
+    if (plan?.action === 'choose') setDropChoice(plan);
+    else if (plan) void commit(plan);
+  }
+  function choose(plan: PileDropPlan) {
+    setDropChoice(null);
+    void commit(plan);
   }
   function card(item: SharedItem): CardGesture {
     const key = keyOf(item.ref);
@@ -2210,7 +2220,7 @@ function usePileGestures({
         setDropTarget((current) => (current === key ? null : current)),
       onDrop: (event) => {
         event.preventDefault();
-        if (dragged) drop(dragged, { type: 'item', ref: item.ref });
+        if (dragged) drop(dragged, { type: 'item', item });
         clear();
       },
       onDragEnd: clear,
@@ -2309,7 +2319,39 @@ function usePileGestures({
       onCancel={() => setRenamePile(null)}
     />
   ) : null;
-  return { card, shelf, rename, busy };
+  const chooser = dropChoice && (
+    <Modal
+      title="Choose a pile"
+      description="Put both cards in an existing pile or create a new pile with them."
+      onClose={() => setDropChoice(null)}
+    >
+      {dropChoice.options.map(({ pile, add }) => (
+        <div
+          key={pile.id}
+          className={`p3-membership-row dk-member p3-${pile.color}`}
+        >
+          <span className="min-w-0 flex-1 break-words font-semibold">
+            {pile.name}
+          </span>
+          {add ? (
+            <Button
+              variant="outline"
+              aria-label={`Add to ${pile.name}`}
+              onClick={() => choose(add)}
+            >
+              Add
+            </Button>
+          ) : (
+            <span>Both cards are already here</span>
+          )}
+        </div>
+      ))}
+      <Button onClick={() => choose(dropChoice.create)}>
+        <Plus aria-hidden="true" /> Create new pile
+      </Button>
+    </Modal>
+  );
+  return { card, shelf, rename, chooser };
 }
 
 /* ----- Selection --------------------------------------------------------- */
@@ -2880,6 +2922,7 @@ function DeskView({
         </Button>
       )}
       {gestures.shelf}
+      {gestures.chooser}
     </section>
   );
 }
@@ -3357,6 +3400,7 @@ function PileDetail({
         </ul>
       )}
       {gestures.shelf}
+      {gestures.chooser}
       {adding && (
         <AddItemsDialog pile={pile} onClose={() => setAdding(false)} />
       )}
